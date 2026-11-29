@@ -56,6 +56,10 @@ struct Candidate: Identifiable, Equatable {
     var firstSeenAt: Date = Date()
     /// 是否已加入下载队列（灰显，避免重复添加）
     var addedToDownloads = false
+    /// 是否为字幕候选（.vtt/.srt/.ass 或 HLS 字幕轨）
+    var isSubtitle = false
+    /// 字幕语言（来自 m3u8 的 LANGUAGE 或文件名推断）
+    var subtitleLanguage: String?
 
     init(id: String, url: URL, title: String? = nil, sources: Set<Source>, firstSeenAt: Date = Date()) {
         self.id = id
@@ -399,6 +403,62 @@ final class BrowserModel: NSObject, ObservableObject {
         return summary
     }
 
+    /// 是否字幕文件地址
+    static func isSubtitleURL(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let bare = lower.components(separatedBy: "?").first ?? lower
+        return bare.hasSuffix(".vtt") || bare.hasSuffix(".srt")
+            || bare.hasSuffix(".ass") || bare.hasSuffix(".ssa")
+    }
+
+    /// 从文件名/路径猜测语言
+    static func guessLanguage(from url: URL) -> String? {
+        let text = (url.lastPathComponent + " " + url.path).lowercased()
+        if text.contains("zh-hans") || text.contains("chs") || text.contains("zh-cn") || text.contains("简体") {
+            return "简体中文"
+        }
+        if text.contains("zh-hant") || text.contains("cht") || text.contains("zh-tw") || text.contains("繁體") {
+            return "繁體中文"
+        }
+        if text.contains("_zh") || text.contains("-zh") || text.contains(".zh.") || text.contains("中文") {
+            return "中文"
+        }
+        if text.contains("_en") || text.contains("-en") || text.contains(".en.") || text.contains("english") {
+            return "English"
+        }
+        if text.contains("_ja") || text.contains("-ja") || text.contains("japanese") {
+            return "日本語"
+        }
+        if text.contains("_ko") || text.contains("-ko") || text.contains("korean") {
+            return "한국어"
+        }
+        return nil
+    }
+
+    /// 字幕候选（不参与 m3u8 探测，直接标为可用）
+    func addSubtitleCandidates(_ items: [(url: URL, name: String?, language: String?)],
+                               source: Candidate.Source) {
+        var changed = false
+        for item in items {
+            let id = item.url.absoluteString
+            if let index = candidates.firstIndex(where: { $0.id == id }) {
+                if !candidates[index].sources.contains(source) {
+                    candidates[index].sources.insert(source)
+                    changed = true
+                }
+                continue
+            }
+            var candidate = Candidate(id: id, url: item.url, title: item.name, sources: [source])
+            candidate.isSubtitle = true
+            candidate.subtitleLanguage = item.language ?? Self.guessLanguage(from: item.url)
+            candidate.state = .available
+            candidates.append(candidate)
+            changed = true
+            DiagnosticsLog.write("[字幕] 发现字幕 " + (candidate.subtitleLanguage ?? "-") + " " + id)
+        }
+        if changed { sortCandidates() }
+    }
+
     // MARK: - 批量标题（前缀/后缀）
 
     private var titleAffixBackup: [String: String] = [:]
@@ -629,6 +689,15 @@ final class BrowserModel: NSObject, ObservableObject {
             candidates[index].info = info
             candidates[index].state = info.drm ? .invalid("受 DRM 保护") : .available
             if info.drm { candidates[index].selected = false }
+            if !info.subtitles.isEmpty {
+                let base = candidates[index].url
+                let items = info.subtitles.compactMap { sub -> (url: URL, name: String?, language: String?)? in
+                    let resolved = URL(string: sub.url, relativeTo: base)?.absoluteString ?? sub.url
+                    guard let url = URL(string: resolved) else { return nil }
+                    return (url, sub.name, sub.language)
+                }
+                addSubtitleCandidates(items, source: .network)
+            }
         case .invalid(let reason):
             candidates[index].state = .invalid(reason)
         case .unreachable(let reason):
@@ -643,7 +712,7 @@ final class BrowserModel: NSObject, ObservableObject {
           try {
             return JSON.stringify(performance.getEntriesByType('resource')
               .map(function(e){ return e.name; })
-              .filter(function(u){ return u.indexOf('.m3u8') >= 0; }));
+              .filter(function(u){ return /\\.(m3u8|vtt|srt|ass|ssa)(\\?|$)/i.test(u); }));
           } catch (e) { return '[]'; }
         })();
         """
@@ -654,7 +723,19 @@ final class BrowserModel: NSObject, ObservableObject {
                   let urls = try? JSONDecoder().decode([String].self, from: data),
                   !urls.isEmpty else { return }
             DispatchQueue.main.async {
-                self.addCandidates(urls.map { LinkParser.Entry(title: nil, url: $0) }, source: .network, inspect: true)
+                let subtitleURLs = urls.filter { Self.isSubtitleURL($0) }
+                let videoURLs = urls.filter { !Self.isSubtitleURL($0) }
+                if !videoURLs.isEmpty {
+                    self.addCandidates(videoURLs.map { LinkParser.Entry(title: nil, url: $0) },
+                                       source: .network, inspect: true)
+                }
+                if !subtitleURLs.isEmpty {
+                    let items = subtitleURLs.compactMap { text -> (url: URL, name: String?, language: String?)? in
+                        guard let url = URL(string: text) else { return nil }
+                        return (url, nil, nil)
+                    }
+                    self.addSubtitleCandidates(items, source: .network)
+                }
             }
         }
     }
@@ -787,7 +868,13 @@ extension BrowserModel: WKScriptMessageHandler {
         }
         guard message.name == "sniff", let url = message.body as? String else { return }
         DispatchQueue.main.async {
-            self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true)
+            if Self.isSubtitleURL(url) {
+                if let parsed = URL(string: url) {
+                    self.addSubtitleCandidates([(parsed, nil, nil)], source: .network)
+                }
+            } else {
+                self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true)
+            }
         }
     }
 }
@@ -807,6 +894,7 @@ struct WebSnifferBrowser: View {
     @ObservedObject private var playback = PlaybackStore.shared
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var library: VideoLibrary
     @StateObject private var model = BrowserModel()
     @StateObject private var bookmarks = BookmarkStore.shared
     @StateObject private var adBlocker = AdBlocker.shared
@@ -926,7 +1014,7 @@ struct WebSnifferBrowser: View {
                 }
             }
             .sheet(isPresented: $showCandidates) {
-                CandidateSheet(model: model) { items in
+                CandidateSheet(model: model, library: library) { items in
                     for item in items {
                         Task {
                         let verdict = await CodecProbe.probe(playlistURL: item.url, codecsHint: nil)
@@ -1227,11 +1315,71 @@ struct CandidateRow: View {
 
 private struct CandidateSheet: View {
     @ObservedObject var model: BrowserModel
+    @ObservedObject var library: VideoLibrary
     let onAdd: ([(url: URL, title: String)]) -> Void
 
     @State private var pendingClearSource: Candidate.Source?
     @State private var showClearConfirm = false
-    @State private var showTitleAffix = false
+    /// 类型筛选：0 全部 / 1 视频 / 2 字幕
+    @State private var typeFilter = 0
+    @State private var sheetKind: SheetKind?
+
+    enum SheetKind: Identifiable {
+        case titleAffix
+        case subtitleTarget(Candidate)
+
+        var id: String {
+            switch self {
+            case .titleAffix: return "affix"
+            case .subtitleTarget(let candidate): return "sub-" + candidate.id
+            }
+        }
+    }
+
+    private var visibleIndices: [Int] {
+        model.candidates.indices.filter { index in
+            let candidate = model.candidates[index]
+            switch typeFilter {
+            case 1: return !candidate.isSubtitle
+            case 2: return candidate.isSubtitle
+            default: return true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subtitleRow(index: Int) -> some View {
+        let candidate = model.candidates[index]
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "captions.bubble")
+                .font(.system(size: 18))
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(candidate.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("字幕")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.blue)
+                    if let language = candidate.subtitleLanguage {
+                        Text(language)
+                    }
+                    Text(candidate.url.pathExtension.uppercased())
+                    Text(candidate.sourcesText)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("下载") { sheetKind = .subtitleTarget(candidate) }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderless)
+        }
+    }
 
     private var clearTitle: String {
         if let source = pendingClearSource {
@@ -1247,10 +1395,23 @@ private struct CandidateSheet: View {
                     Text("暂未发现视频，试试播放页面里的视频后再看。")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(model.candidates.indices, id: \.self) { index in
-                    CandidateRow(candidate: $model.candidates[index],
-                                 onToggle: { model.toggle(model.candidates[index].id) },
-                                 onCommitURL: { model.commitCandidateURL(id: model.candidates[index].id) })
+                Section {
+                    Picker("类型", selection: $typeFilter) {
+                        Text("全部").tag(0)
+                        Text("视频").tag(1)
+                        Text("字幕").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                ForEach(visibleIndices, id: \.self) { index in
+                    if model.candidates[index].isSubtitle {
+                        subtitleRow(index: index)
+                    } else {
+                        CandidateRow(candidate: $model.candidates[index],
+                                     onToggle: { model.toggle(model.candidates[index].id) },
+                                     onCommitURL: { model.commitCandidateURL(id: model.candidates[index].id) })
+                    }
                 }
             }
             .navigationTitle("候选（\(model.selectedCount)/\(model.candidates.count)）")
@@ -1266,8 +1427,15 @@ private struct CandidateSheet: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
-            .sheet(isPresented: $showTitleAffix) {
-                TitleAffixSheet(model: model)
+            .sheet(item: $sheetKind) { kind in
+                switch kind {
+                case .titleAffix:
+                    TitleAffixSheet(model: model)
+                case .subtitleTarget(let candidate):
+                    SubtitleDownloadSheet(candidate: candidate, library: library) { message in
+                        DiagnosticsLog.write("[字幕] " + message)
+                    }
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1275,7 +1443,7 @@ private struct CandidateSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        showTitleAffix = true
+                        sheetKind = .titleAffix
                     } label: {
                         Label("批量标题", systemImage: "textformat")
                     }
@@ -1789,5 +1957,106 @@ private struct TitleAffixSheet: View {
             return
         }
         applied = model.applyTitleTemplate(template, onlySelected: onlySelected)
+    }
+}
+// MARK: - 字幕保存目标选择
+
+private struct SubtitleDownloadSheet: View {
+    let candidate: Candidate
+    @ObservedObject var library: VideoLibrary
+    let onFinish: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var downloading = false
+    @State private var errorText: String?
+    @State private var search = ""
+
+    private var items: [VideoItem] {
+        let all = library.items.filter { library.hasPlaylist($0) }
+        let keyword = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(keyword) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        Task { await run(target: nil) }
+                    } label: {
+                        Label("存到「待用字幕」（稍后再指定视频）", systemImage: "tray.and.arrow.down")
+                    }
+                    .disabled(downloading)
+                } footer: {
+                    Text("待用字幕可在播放器的「字幕」菜单里手动载入。")
+                }
+
+                Section {
+                    ForEach(items) { item in
+                        Button {
+                            Task { await run(target: item) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+                                Text(PlaybackStore.timeText(item.duration))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(downloading)
+                    }
+                } header: {
+                    Text("保存到该视频（播放时自动生效）")
+                }
+
+                if downloading {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("下载中…")
+                        }
+                    }
+                }
+
+                if let errorText {
+                    Section {
+                        Text(errorText)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .searchable(text: $search, prompt: "搜索视频")
+            .navigationTitle("保存字幕到")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func run(target: VideoItem?) async {
+        downloading = true
+        errorText = nil
+        do {
+            let result = try await SubtitleFetcher.fetch(url: candidate.url)
+            let saved = try SubtitleFetcher.save(result,
+                                                 to: target,
+                                                 libraryNameHint: candidate.subtitleLanguage ?? candidate.title)
+            let message = target == nil
+                ? "已存到待用字幕：" + saved.lastPathComponent
+                : "已保存到《" + (target?.title ?? "") + "》"
+            DiagnosticsLog.write("[字幕] " + message + "（合并=" + String(result.isMerged) + "）")
+            onFinish(message)
+            dismiss()
+        } catch {
+            errorText = error.localizedDescription
+        }
+        downloading = false
     }
 }

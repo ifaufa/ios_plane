@@ -705,6 +705,18 @@ struct PlayerView: View {
                 Text(ttsEnabled ? "朗读字幕：开 ✓" : "朗读字幕：关")
             }
             Divider()
+            Menu("从待用字幕载入…") {
+                let files = SubtitleFetcher.inboxFiles()
+                if files.isEmpty {
+                    Text("待用目录为空")
+                } else {
+                    ForEach(files, id: \.self) { file in
+                        Button(file.lastPathComponent) {
+                            _ = SubtitleCenter.shared.importFile(from: file)
+                        }
+                    }
+                }
+            }
             Button("加载字幕文件…") { showSubtitleImporter = true }
         } label: {
             Image(systemName: subtitles.isActive ? "captions.bubble.fill" : "captions.bubble")

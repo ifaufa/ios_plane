@@ -8,9 +8,18 @@ struct M3U8Variant: Hashable, Identifiable {
     var codecs: String?
 }
 
+struct M3U8Subtitle: Hashable, Identifiable {
+    var id: String { url }
+    var url: String
+    var name: String
+    var language: String?
+    var isDefault: Bool
+}
+
 struct M3U8Info: Equatable {
     var isMaster = false
     var variants: [M3U8Variant] = []
+    var subtitles: [M3U8Subtitle] = []
     var duration: Double = 0
     var segmentCount: Int = 0
     var encrypted = false
@@ -57,6 +66,19 @@ enum M3U8Inspector {
         }
 
         var info = M3U8Info()
+
+        // 字幕轨（#EXT-X-MEDIA:TYPE=SUBTITLES）——主列表与媒体列表都可能出现
+        for line in lines where line.hasPrefix("#EXT-X-MEDIA") {
+            let attrs = parseAttributes(line)
+            guard (attrs["TYPE"] ?? "").uppercased() == "SUBTITLES",
+                  let uri = attrs["URI"], !uri.isEmpty else { continue }
+            let absolute = URL(string: uri, relativeTo: baseURL)?.absoluteString ?? uri
+            guard !info.subtitles.contains(where: { $0.url == absolute }) else { continue }
+            info.subtitles.append(M3U8Subtitle(url: absolute,
+                                               name: attrs["NAME"] ?? (attrs["LANGUAGE"] ?? "字幕"),
+                                               language: attrs["LANGUAGE"],
+                                               isDefault: (attrs["DEFAULT"] ?? "NO").uppercased() == "YES"))
+        }
 
         if lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }) {
             info.isMaster = true
