@@ -91,6 +91,14 @@ final class SubtitleCenter: ObservableObject {
         }
     }
 
+    /// 重新扫描当前视频的字幕目录（生成字幕增量写入后调用）
+    func refresh() {
+        guard let id = currentVideoID,
+              let video = SegmentEditStore.shared.library?.items.first(where: { $0.id == id }) else { return }
+        rescan(directory: mediaDirectory(for: video))
+        if primary == nil, let first = tracks.first { primary = first }
+    }
+
     func clear() {
         tracks = []
         primary = nil

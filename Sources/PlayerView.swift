@@ -34,6 +34,12 @@ struct PlayerView: View {
     /// 全屏常驻时钟：0 关闭，1 仅时间，2 时间+日期
     @AppStorage("playback.clockMode") private var clockMode = 0
     @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
+    @AppStorage(FeatureFlags.sleepKey) private var sleepFeatureEnabled = true
+    @AppStorage(FeatureFlags.asrKey) private var asrFeatureEnabled = true
+    @AppStorage(FeatureFlags.introOutroKey) private var introFeatureEnabled = true
+    @AppStorage(FeatureFlags.introAutoKey) private var introAutoEnabled = false
+    @ObservedObject private var subtitleGen = SubtitleGenStore.shared
+    @State private var introSuggestion: IntroOutroAnalyzer.Suggestion?
 
     private static let clockDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -330,6 +336,26 @@ struct PlayerView: View {
                 }
 
                 subtitleMenu
+                if sleepFeatureEnabled {
+                    Menu {
+                        Button("15 分钟") { store.setSleep(minutes: 15) }
+                        Button("30 分钟") { store.setSleep(minutes: 30) }
+                        Button("45 分钟") { store.setSleep(minutes: 45) }
+                        Button("60 分钟") { store.setSleep(minutes: 60) }
+                        Button("90 分钟") { store.setSleep(minutes: 90) }
+                        Divider()
+                        Button("本集结束后停止") { store.setSleepUntilEndOfEpisode() }
+                        if store.sleepActive {
+                            Divider()
+                            Button("取消定时", role: .destructive) { store.cancelSleep() }
+                        }
+                    } label: {
+                        Image(systemName: store.sleepActive ? "moon.zzz.fill" : "moon.zzz")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 28, height: 28)
+                    }
+                }
                 gravityMenu
                 rateMenu
 
@@ -705,6 +731,17 @@ struct PlayerView: View {
                 Text(ttsEnabled ? "朗读字幕：开 ✓" : "朗读字幕：关")
             }
             Divider()
+            if asrFeatureEnabled {
+                Button {
+                    guard let video = store.currentVideo else { return }
+                    let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
+                    let language = UserDefaults.standard.string(forKey: "asr.language") ?? "zh-CN"
+                    SubtitleGenStore.shared.start(video: video, localURL: url, language: language)
+                } label: {
+                    Text(subtitleGen.isRunning ? "正在生成字幕…" : "自动生成字幕（语音转写）")
+                }
+                .disabled(subtitleGen.isRunning || store.currentVideo == nil)
+            }
             Menu("从待用字幕载入…") {
                 let files = SubtitleFetcher.inboxFiles()
                 if files.isEmpty {

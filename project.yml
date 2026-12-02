@@ -24,6 +24,7 @@ targets:
           NSAllowsArbitraryLoads: true
         UIFileSharingEnabled: true
         NSLocalNetworkUsageDescription: 用于把本地分片视频通过 AirPlay 投屏到电视
+        NSSpeechRecognitionUsageDescription: 用于把视频里的语音转写成字幕文件（全部在设备本地完成）
         NSBonjourServices:
           - _http._tcp
         LSSupportsOpeningDocumentsInPlace: true

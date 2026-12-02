@@ -300,6 +300,7 @@ final class PlaybackStore: ObservableObject {
 
     func close(notify: Bool = true, keepFullscreen: Bool = false) {
         cancelCountdown()
+        cancelSleep()
         removeLoopObserver()
         isLooping = false
         loopStart = nil
@@ -574,6 +575,12 @@ final class PlaybackStore: ObservableObject {
     /// 进入倒计时（可取消）
     /// - Parameter ignoreOutroSuppressed: 播完自然结束时仍要切下一集，不受"取消跳片尾"影响
     private func beginCountdown(reason: String, ignoreOutroSuppressed: Bool = false) {
+        // 「本集结束」定时：不再自动连播
+        if stopAtEpisodeEnd {
+            DiagnosticsLog.write("[定时] 本集结束 → 停止播放")
+            finishPlayback()
+            return
+        }
         guard countdownNext == nil else { return }
         guard ignoreOutroSuppressed || !outroSuppressed else { return }
         guard PlaybackPrefs.shared.autoNext, let current = currentVideo else { return }
@@ -607,6 +614,80 @@ final class PlaybackStore: ObservableObject {
         pendingAutoNext = true
         DiagnosticsLog.write("[播放] 连播 → \(next.title)")
         openEpisodeHandler?(next)
+    }
+
+    // MARK: - 睡眠定时
+
+    @Published private(set) var sleepDeadline: Date?
+    @Published private(set) var sleepRemaining: Int = 0
+    @Published private(set) var stopAtEpisodeEnd = false
+    @Published var sleepNotice: String?
+    private var sleepTimer: Timer?
+
+    var sleepActive: Bool { sleepDeadline != nil || stopAtEpisodeEnd }
+
+    func setSleep(minutes: Int) {
+        sleepTimer?.invalidate()
+        stopAtEpisodeEnd = false
+        let deadline = Date().addingTimeInterval(Double(max(1, minutes)) * 60)
+        sleepDeadline = deadline
+        sleepRemaining = minutes * 60
+        DiagnosticsLog.write("[定时] 设定 " + String(minutes) + " 分钟")
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickSleep() }
+        }
+    }
+
+    func setSleepUntilEndOfEpisode() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepRemaining = 0
+        stopAtEpisodeEnd = true
+        DiagnosticsLog.write("[定时] 本集结束后停止")
+    }
+
+    func cancelSleep() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepRemaining = 0
+        stopAtEpisodeEnd = false
+        DiagnosticsLog.write("[定时] 已取消")
+    }
+
+    private func tickSleep() {
+        guard let deadline = sleepDeadline else { return }
+        let remain = Int(deadline.timeIntervalSinceNow.rounded())
+        sleepRemaining = max(0, remain)
+        if remain <= 0 { stopBySleep() }
+    }
+
+    private func stopBySleep() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepRemaining = 0
+        if countdownNext != nil { cancelCountdown() }
+        fadeOutAndPause()
+        DiagnosticsLog.write("[定时] 到点 → 淡出并暂停")
+    }
+
+    private func fadeOutAndPause() {
+        let base = player.volume
+        let steps = 6
+        for step in 1...steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * Double(step)) { [weak self] in
+                guard let self else { return }
+                self.player.volume = base * Float(steps - step) / Float(steps)
+                if step == steps {
+                    self.player.pause()
+                    self.expectsPlaying = false
+                    self.player.volume = base
+                    self.sleepNotice = "已按定时停止"
+                }
+            }
+        }
     }
 
     /// 用户点「立即跳转」：不等倒计时，马上播下一集
