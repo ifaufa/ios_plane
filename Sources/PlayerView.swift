@@ -228,16 +228,7 @@ struct PlayerView: View {
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
         .task(id: store.videoID) {
-            guard introFeatureEnabled, introAutoEnabled,
-                  let video = store.currentVideo,
-                  video.fileName.lowercased().hasSuffix(".mp4") else { return }
-            let existing = PlaybackPrefs.shared.timing(forTitle: video.title)
-            guard existing.introLength < 1 else { return }
-            let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
-            let duration = store.player.currentItem?.duration.seconds ?? video.duration
-            guard duration > 120 else { return }
-            let suggestion = await IntroOutroAnalyzer.analyze(url: url, duration: duration)
-            await MainActor.run { self.introSuggestion = suggestion }
+            await analyzeIntroIfNeeded()
         }
         .onChange(of: subtitleTime) { _ in
             guard ttsEnabled else { return }
@@ -662,13 +653,18 @@ struct PlayerView: View {
     @ViewBuilder
     private var subtitleOverlay: some View {
         let texts = subtitles.texts(at: subtitleTime)
-        if texts.primary != nil || texts.secondary != nil {
+        let generating = (texts.primary == nil && texts.secondary == nil)
+            && SubtitleGenStore.shared.isGenerating(for: store.currentVideo?.id)
+        if texts.primary != nil || texts.secondary != nil || generating {
             VStack(spacing: 4) {
                 if let primary = texts.primary {
                     subtitleLine(primary, scale: 1.0)
                 }
                 if let secondary = texts.secondary {
                     subtitleLine(secondary, scale: 0.82)
+                }
+                if generating {
+                    subtitleLine("字幕生成中…", scale: 0.9)
                 }
             }
             .padding(.horizontal, 14)
@@ -678,6 +674,22 @@ struct PlayerView: View {
             .allowsHitTesting(false)
             .animation(.easeOut(duration: 0.12), value: texts.primary)
         }
+    }
+
+    /// 片头片尾建议（仅 MP4；同系列已有设置则跳过）
+    private func analyzeIntroIfNeeded() async {
+        guard introFeatureEnabled, introAutoEnabled,
+              let video = store.currentVideo,
+              video.fileName.lowercased().hasSuffix(".mp4") else { return }
+        let existing = PlaybackPrefs.shared.timing(forTitle: video.title)
+        guard existing.introLength < 1 else { return }
+        let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
+        let duration = store.player.currentItem?.duration.seconds ?? video.duration
+        guard duration > 120 else { return }
+        guard let suggestion = await IntroOutroAnalyzer.analyze(url: url, duration: duration) else { return }
+        introSuggestion = suggestion
+        DiagnosticsLog.write("[片头] 建议 片头=" + String(format: "%.0f", suggestion.intro)
+                             + "s 片尾=" + String(format: "%.0f", suggestion.outro) + "s")
     }
 
     private func readableSubtitleText() -> String? {

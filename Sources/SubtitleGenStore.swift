@@ -48,7 +48,8 @@ final class SubtitleGenStore: ObservableObject {
                 DiagnosticsLog.write("[翻译] 结果数量不匹配，跳过写盘")
                 return
             }
-            let vtt = SubtitleTranslationWriter.vtt(from: snapshot, translations: translated)
+            let cueList = snapshot.map { SubtitleCue(start: $0.start, end: $0.end, text: $0.text) }
+            let vtt = SubtitleTranslationWriter.vtt(from: cueList, translations: translated)
             _ = SubtitleCenter.shared.writeTranslatedTrack(named: "asr-zh.vtt", vtt: vtt)
         }
     }

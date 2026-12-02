@@ -4,7 +4,7 @@ import SwiftUI
 import Translation
 #endif
 
-/// 字幕翻译（Apple 离线翻译，iOS 17.4+）
+/// 字幕翻译（Apple 离线翻译，iOS 18.0+）
 /// 用 SwiftUI 的 translationTask 提供 TranslationSession，这里做请求排队
 @MainActor
 final class SubtitleTranslator: ObservableObject {
@@ -16,7 +16,7 @@ final class SubtitleTranslator: ObservableObject {
     private var continuation: CheckedContinuation<[String], Never>?
 
     static var isSupported: Bool {
-        if #available(iOS 17.4, *) { return true }
+        if #available(iOS 18.0, *) { return true }
         return false
     }
 
@@ -26,7 +26,7 @@ final class SubtitleTranslator: ObservableObject {
         pending = texts
         return await withCheckedContinuation { cont in
             continuation = cont
-            if #available(iOS 17.4, *) {
+            if #available(iOS 18.0, *) {
                 configuration = TranslationSession.Configuration(
                     source: nil,
                     target: Locale.Language(identifier: language)
@@ -35,7 +35,7 @@ final class SubtitleTranslator: ObservableObject {
         }
     }
 
-    @available(iOS 17.4, *)
+    @available(iOS 18.0, *)
     func run(session: TranslationSession) async {
         let input = pending
         defer {
@@ -72,7 +72,7 @@ struct TranslationHostModifier: ViewModifier {
     @ObservedObject private var translator = SubtitleTranslator.shared
 
     func body(content: Content) -> some View {
-        if #available(iOS 17.4, *) {
+        if #available(iOS 18.0, *) {
             content.translationTask(translator.configuration) { session in
                 await translator.run(session: session)
             }
