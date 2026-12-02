@@ -1423,6 +1423,12 @@ struct EngineSettingsView: View {
     @AppStorage("playback.clockMode") private var clockMode = 0
     @AppStorage("playback.gravity") private var gravityDefault = 0
     @AppStorage("playback.countdownSeconds") private var countdownSeconds = 7
+    @AppStorage(FeatureFlags.sleepKey) private var featureSleep = true
+    @AppStorage(FeatureFlags.introOutroKey) private var featureIntro = true
+    @AppStorage(FeatureFlags.introAutoKey) private var featureIntroAuto = false
+    @AppStorage(FeatureFlags.asrKey) private var featureASR = true
+    @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
+    @AppStorage("asr.language") private var asrLanguage = "zh-CN"
     @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
@@ -1554,6 +1560,27 @@ struct EngineSettingsView: View {
                     Text("字幕朗读")
                 } footer: {
                     Text("开启后，播放时会把当前字幕用系统语音读出来（离线合成）。排队模式不会漏句但可能略微滞后；打断模式始终紧跟画面。朗读期间会临时压低视频音量，读完平滑恢复。若中文无声，请到 设置 → 辅助功能 → 朗读内容 → 声音 下载中文语音。")
+                }
+                Section {
+                    Toggle("睡眠定时器", isOn: $featureSleep)
+                    Toggle("片头片尾智能建议", isOn: $featureIntro)
+                    if featureIntro {
+                        Toggle("打开视频时自动分析", isOn: $featureIntroAuto)
+                    }
+                    Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
+                    Toggle("字幕翻译（离线）", isOn: $featureTranslate)
+                    if featureASR {
+                        Picker("识别语言", selection: $asrLanguage) {
+                            Text("中文（普通话）").tag("zh-CN")
+                            Text("英语").tag("en-US")
+                            Text("日语").tag("ja-JP")
+                            Text("韩语").tag("ko-KR")
+                        }
+                    }
+                } header: {
+                    Text("智能与辅助")
+                } footer: {
+                    Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），开启「自动分析」后打开视频会在后台给出建议。自动生成字幕：优先设备本地识别，语言不支持时走在线。字幕翻译：使用系统离线翻译（iOS 17.4+），译文显示为第二行。")
                 }
                 Section {
                     Toggle("启用视频编辑功能", isOn: $editEnabled)

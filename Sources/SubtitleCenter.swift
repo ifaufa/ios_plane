@@ -62,6 +62,7 @@ final class SubtitleCenter: ObservableObject {
             secondary = nil
         }
         currentVideoID = video.id
+        currentVideo = video
         rescan(directory: mediaDirectory(for: video))
 
         let defaults = UserDefaults.standard
@@ -89,6 +90,33 @@ final class SubtitleCenter: ObservableObject {
         } else {
             DiagnosticsLog.write("[字幕] 当前无主字幕（文件 " + String(tracks.count) + " 条）")
         }
+    }
+
+    /// 当前视频（供翻译写盘定位目录）
+    private(set) var currentVideo: VideoItem?
+
+    var primaryCues: [SubtitleCue] { primary?.cues ?? [] }
+
+    /// 写入译文轨（与主字幕同目录），并自动设为次轨
+    @discardableResult
+    func writeTranslatedTrack(named name: String, vtt: String) -> Bool {
+        guard let video = currentVideo else { return false }
+        let dir = mediaDirectory(for: video).appendingPathComponent("subtitles", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(name)
+        do {
+            try vtt.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            DiagnosticsLog.write("[翻译] 写入译文失败：" + error.localizedDescription)
+            return false
+        }
+        rescan(directory: mediaDirectory(for: video))
+        if let track = tracks.first(where: { $0.fileName == "subtitles/" + name }) {
+            selectSecondary(track)
+            DiagnosticsLog.write("[翻译] 已生成译文轨 " + name)
+            return true
+        }
+        return false
     }
 
     /// 重新扫描当前视频的字幕目录（生成字幕增量写入后调用）

@@ -30,6 +30,29 @@ final class SubtitleGenStore: ObservableObject {
         return false
     }
 
+    /// 该视频是否正在生成（用于"字幕生成中…"占位）
+    func isGenerating(for id: UUID?) -> Bool {
+        guard let id, isRunning else { return false }
+        return activeVideoID == id
+    }
+
+    /// 翻译（原文生成完成后统一翻译为中文）
+    private func translateIfNeeded() {
+        guard FeatureFlags.translateEnabled, SubtitleTranslator.isSupported else { return }
+        let snapshot = cues
+        guard !snapshot.isEmpty else { return }
+        Task { @MainActor in
+            let texts = snapshot.map { $0.text }
+            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            guard translated.count == snapshot.count else {
+                DiagnosticsLog.write("[翻译] 结果数量不匹配，跳过写盘")
+                return
+            }
+            let vtt = SubtitleTranslationWriter.vtt(from: snapshot, translations: translated)
+            _ = SubtitleCenter.shared.writeTranslatedTrack(named: "asr-zh.vtt", vtt: vtt)
+        }
+    }
+
     var statusText: String {
         switch state {
         case .idle: return ""
@@ -143,6 +166,7 @@ final class SubtitleGenStore: ObservableObject {
                 state = .finished
                 writeIfNeeded(force: true)
                 DiagnosticsLog.write("[ASR] 完成，共 " + String(cues.count) + " 句")
+                translateIfNeeded()
             } else if cues.count - writtenCount >= 8 {
                 writeIfNeeded(force: true)
             }

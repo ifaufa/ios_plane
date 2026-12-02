@@ -126,6 +126,37 @@ struct PlayerView: View {
                 .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
             }
 
+            if let suggestion = introSuggestion {
+                HStack(spacing: 8) {
+                    Image(systemName: "wand.and.stars").font(.caption)
+                    Text("建议 片头 " + Self.secondsText(suggestion.intro) + " / 片尾 " + Self.secondsText(suggestion.outro)).font(.caption2)
+                    Button("采纳") {
+                        if let video = store.currentVideo {
+                            if suggestion.intro >= 5 {
+                                PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
+                            }
+                            if suggestion.outro >= 10 {
+                                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title)
+                            }
+                            store.seriesTiming = PlaybackPrefs.shared.timing(forTitle: video.title)
+                        }
+                        introSuggestion = nil
+                        DiagnosticsLog.write("[片头] 已采纳建议")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.white.opacity(0.22), in: Capsule())
+                    Button("忽略") { introSuggestion = nil }
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.black.opacity(0.75), in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.top, 92)
+            }
+
             if store.isMarkingPoints {
                 HStack(spacing: 8) {
                     Button {
@@ -195,6 +226,19 @@ struct PlayerView: View {
             SubtitleCenter.shared.prepare(for: store.currentVideo)
         }
         .onDisappear { SubtitleCenter.shared.clear() }
+        .subtitleTranslationHost()
+        .task(id: store.videoID) {
+            guard introFeatureEnabled, introAutoEnabled,
+                  let video = store.currentVideo,
+                  video.fileName.lowercased().hasSuffix(".mp4") else { return }
+            let existing = PlaybackPrefs.shared.timing(forTitle: video.title)
+            guard existing.introLength < 1 else { return }
+            let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
+            let duration = store.player.currentItem?.duration.seconds ?? video.duration
+            guard duration > 120 else { return }
+            let suggestion = await IntroOutroAnalyzer.analyze(url: url, duration: duration)
+            await MainActor.run { self.introSuggestion = suggestion }
+        }
         .onChange(of: subtitleTime) { _ in
             guard ttsEnabled else { return }
             SubtitleSpeaker.shared.handle(text: readableSubtitleText())
@@ -604,6 +648,10 @@ struct PlayerView: View {
         }
     }
 
+    private static func secondsText(_ seconds: Double) -> String {
+        seconds >= 1 ? String(format: "%.0f 秒", seconds) : "无"
+    }
+
     private static func rateText(_ value: Double) -> String {
         if abs(value - 1.0) < 0.01 { return "1×" }
         return String(format: "%g×", value)
@@ -754,6 +802,18 @@ struct PlayerView: View {
                     }
                 }
             }
+            Button("翻译当前字幕为中文") {
+                Task { @MainActor in
+                    let cues = subtitles.primaryCues
+                    guard !cues.isEmpty else { return }
+                    let texts = cues.map { $0.text }
+                    let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+                    guard translated.count == cues.count else { return }
+                    let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: translated)
+                    _ = SubtitleCenter.shared.writeTranslatedTrack(named: "zh.vtt", vtt: vtt)
+                }
+            }
+            .disabled(subtitles.primaryCues.isEmpty || !SubtitleTranslator.isSupported)
             Button("加载字幕文件…") { showSubtitleImporter = true }
         } label: {
             Image(systemName: subtitles.isActive ? "captions.bubble.fill" : "captions.bubble")
