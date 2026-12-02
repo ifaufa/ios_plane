@@ -685,13 +685,18 @@ struct PlayerView: View {
         }
     }
 
+    private var playerDuration: Double {
+        let value = store.player.currentItem?.duration.seconds ?? 0
+        return value.isFinite && value > 0 ? value : 0
+    }
+
     private func adoptIntroSuggestion(_ suggestion: IntroOutroAnalyzer.Suggestion) {
         if let video = store.currentVideo {
             if suggestion.intro >= 5 {
                 PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
             }
             if suggestion.outro >= 10 {
-                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title, refDuration: store.currentDuration)
+                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title, refDuration: playerDuration)
             }
         }
         introSuggestion = nil
