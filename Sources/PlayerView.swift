@@ -126,36 +126,7 @@ struct PlayerView: View {
                 .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
             }
 
-            if let suggestion = introSuggestion {
-                HStack(spacing: 8) {
-                    Image(systemName: "wand.and.stars").font(.caption)
-                    Text("建议 片头 " + Self.secondsText(suggestion.intro) + " / 片尾 " + Self.secondsText(suggestion.outro)).font(.caption2)
-                    Button("采纳") {
-                        if let video = store.currentVideo {
-                            if suggestion.intro >= 5 {
-                                PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
-                            }
-                            if suggestion.outro >= 10 {
-                                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title)
-                            }
-                            store.seriesTiming = PlaybackPrefs.shared.timing(forTitle: video.title)
-                        }
-                        introSuggestion = nil
-                        DiagnosticsLog.write("[片头] 已采纳建议")
-                    }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(.white.opacity(0.22), in: Capsule())
-                    Button("忽略") { introSuggestion = nil }
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.75))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(.black.opacity(0.75), in: Capsule())
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .padding(.top, 92)
-            }
+            introSuggestionBanner
 
             if store.isMarkingPoints {
                 HStack(spacing: 8) {
@@ -676,13 +647,65 @@ struct PlayerView: View {
         }
     }
 
+    /// 片头片尾建议条
+    @ViewBuilder
+    private var introSuggestionBanner: some View {
+        if let suggestion = introSuggestion {
+            HStack(spacing: 8) {
+                Image(systemName: "wand.and.stars").font(.caption)
+                Text("建议 片头 " + Self.secondsText(suggestion.intro) + " / 片尾 " + Self.secondsText(suggestion.outro))
+                    .font(.caption2)
+                Button("采纳") { adoptIntroSuggestion(suggestion) }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.white.opacity(0.22), in: Capsule())
+                Button("忽略") { introSuggestion = nil }
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.75), in: Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.top, 92)
+        }
+    }
+
+    /// 把当前主字幕翻译为中文（写入 zh.vtt 并设为次轨）
+    private func translateCurrentSubtitle() {
+        guard #available(iOS 18.0, *) else { return }
+        let cues = subtitles.primaryCues
+        guard !cues.isEmpty else { return }
+        Task { @MainActor in
+            let texts = cues.map { $0.text }
+            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            guard translated.count == cues.count else { return }
+            let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: translated)
+            _ = SubtitleCenter.shared.writeTranslatedTrack(named: "zh.vtt", vtt: vtt)
+        }
+    }
+
+    private func adoptIntroSuggestion(_ suggestion: IntroOutroAnalyzer.Suggestion) {
+        if let video = store.currentVideo {
+            if suggestion.intro >= 5 {
+                PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
+            }
+            if suggestion.outro >= 10 {
+                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title)
+            }
+            store.seriesTiming = PlaybackPrefs.shared.timing(forTitle: video.title)
+        }
+        introSuggestion = nil
+        DiagnosticsLog.write("[片头] 已采纳建议")
+    }
+
     /// 片头片尾建议（仅 MP4；同系列已有设置则跳过）
     private func analyzeIntroIfNeeded() async {
         guard introFeatureEnabled, introAutoEnabled,
               let video = store.currentVideo,
               video.fileName.lowercased().hasSuffix(".mp4") else { return }
         let existing = PlaybackPrefs.shared.timing(forTitle: video.title)
-        guard existing.introLength < 1 else { return }
+        guard (existing?.introLength ?? 0) < 1 else { return }
         let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
         let duration = store.player.currentItem?.duration.seconds ?? video.duration
         guard duration > 120 else { return }
@@ -825,7 +848,7 @@ struct PlayerView: View {
                     _ = SubtitleCenter.shared.writeTranslatedTrack(named: "zh.vtt", vtt: vtt)
                 }
             }
-            .disabled(subtitles.primaryCues.isEmpty || !SubtitleTranslator.isSupported)
+            .disabled(subtitles.primaryCues.isEmpty || !TranslationSupport.isAvailable)
             Button("加载字幕文件…") { showSubtitleImporter = true }
         } label: {
             Image(systemName: subtitles.isActive ? "captions.bubble.fill" : "captions.bubble")

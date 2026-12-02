@@ -38,9 +38,10 @@ final class SubtitleGenStore: ObservableObject {
 
     /// 翻译（原文生成完成后统一翻译为中文）
     private func translateIfNeeded() {
-        guard FeatureFlags.translateEnabled, SubtitleTranslator.isSupported else { return }
+        guard FeatureFlags.translateEnabled, TranslationSupport.isAvailable else { return }
         let snapshot = cues
         guard !snapshot.isEmpty else { return }
+        guard #available(iOS 18.0, *) else { return }
         Task { @MainActor in
             let texts = snapshot.map { $0.text }
             let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
