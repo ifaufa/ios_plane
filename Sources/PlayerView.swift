@@ -691,9 +691,8 @@ struct PlayerView: View {
                 PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
             }
             if suggestion.outro >= 10 {
-                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title)
+                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title, refDuration: store.currentDuration)
             }
-            store.seriesTiming = PlaybackPrefs.shared.timing(forTitle: video.title)
         }
         introSuggestion = nil
         DiagnosticsLog.write("[片头] 已采纳建议")
@@ -839,6 +838,7 @@ struct PlayerView: View {
             }
             Button("翻译当前字幕为中文") {
                 Task { @MainActor in
+                    guard #available(iOS 18.0, *) else { return }
                     let cues = subtitles.primaryCues
                     guard !cues.isEmpty else { return }
                     let texts = cues.map { $0.text }
