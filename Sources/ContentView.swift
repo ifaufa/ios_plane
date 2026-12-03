@@ -1427,7 +1427,9 @@ struct EngineSettingsView: View {
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
-    @AppStorage("asr.engine") private var asrEngine = "legacy"
+    @AppStorage("asr.engine") private var asrEngine = "auto"
+    @AppStorage("asr.allowOnline") private var asrAllowOnline = true
+    @AppStorage("playback.sleepExit") private var sleepExit = false
     @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
@@ -1562,6 +1564,12 @@ struct EngineSettingsView: View {
                 }
                 Section {
                     Toggle("睡眠定时器", isOn: $featureSleep)
+                    if featureSleep {
+                        Picker("定时到点行为", selection: $sleepExit) {
+                            Text("暂停播放").tag(false)
+                            Text("退出播放器").tag(true)
+                        }
+                    }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     Toggle("字幕翻译（离线）", isOn: $featureTranslate)
                     if featureASR {

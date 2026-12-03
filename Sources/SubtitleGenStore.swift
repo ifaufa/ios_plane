@@ -20,6 +20,7 @@ final class SubtitleGenStore: ObservableObject {
     @Published private(set) var cueCount = 0
     @Published private(set) var usingOnDevice = true
     @Published private(set) var stageText = ""
+    @Published private(set) var usedModern = false
 
     private var cancelRequested = false
     private var cues: [(start: Double, end: Double, text: String)] = []
@@ -50,7 +51,8 @@ final class SubtitleGenStore: ObservableObject {
                 ? "生成中 " + String(Int(progress * 100)) + "%…"
                 : stageText
         case .finished:
-            return "已生成（" + String(cueCount) + " 句）"
+            let engine = usedModern ? "新一代" : (usingOnDevice ? "通用·端侧" : "通用·在线")
+            return "已生成（" + String(cueCount) + " 句 · " + engine + "）"
         case .failed(let message):
             return "生成失败：" + message
         }
@@ -112,7 +114,10 @@ final class SubtitleGenStore: ObservableObject {
                         LocalHLS.stopPlayback()
                     }
                 }
-                if UserDefaults.standard.string(forKey: "asr.engine") == "modern" {
+                let enginePref = UserDefaults.standard.string(forKey: "asr.engine") ?? "auto"
+                let preferModern = enginePref == "modern"
+                    || (enginePref == "auto" && (language.hasPrefix("ja") || language.hasPrefix("en")))
+                if preferModern {
                     try await transcribeModern(audioURL: audioURL, language: language)
                 } else {
                     try await transcribe(audioURL: audioURL, language: language)
@@ -144,6 +149,7 @@ final class SubtitleGenStore: ObservableObject {
         flush(force: true)
         guard !cancelRequested else { state = .idle; return }
         state = .finished
+        usedModern = true
         DiagnosticsLog.write("[ASR] 新一代引擎完成，共 " + String(cueCount) + " 句")
         translateIfNeeded()
     }
@@ -214,7 +220,8 @@ final class SubtitleGenStore: ObservableObject {
             throw GenError(message: "音频读取启动失败")
         }
 
-        let perChunk = 16000 * 20        // 20 秒
+        let perChunk = 16000 * 40        // 40 秒
+        let overlap = 16000 * 1          // 1 秒重叠，避免切断句子
         var pending: [Float] = []
         var chunkStart: Double = 0
         var processed: Double = 0
@@ -239,12 +246,12 @@ final class SubtitleGenStore: ObservableObject {
 
             while pending.count >= perChunk, !cancelRequested {
                 let chunk = Array(pending.prefix(perChunk))
-                pending.removeFirst(perChunk)
+                pending.removeFirst(perChunk - overlap)
                 try await recognize(chunk: chunk,
                                     offset: chunkStart,
                                     recognizer: recognizer,
                                     language: language)
-                chunkStart += Double(perChunk) / 16000.0
+                chunkStart += Double(perChunk - overlap) / 16000.0
                 processed = chunkStart
                 let progress = duration > 1 ? min(1, processed / duration) : 0
                 state = .running(progress)
@@ -265,6 +272,7 @@ final class SubtitleGenStore: ObservableObject {
         flush(force: true)
         state = .finished
         stageText = ""
+        usedModern = false
         DiagnosticsLog.write("[ASR] 完成，共 " + String(cueCount) + " 句，端侧=" + String(usingOnDevice))
         translateIfNeeded()
     }
@@ -288,6 +296,10 @@ final class SubtitleGenStore: ObservableObject {
             if Self.isNoSpeech(message) { return }
 
             if usingOnDevice, Self.isOnDeviceUnavailable(message) {
+                let allowOnline = (UserDefaults.standard.object(forKey: "asr.allowOnline") as? Bool) ?? true
+                guard allowOnline else {
+                    throw GenError(message: "端侧不可用，已按设置停止（可在设置中允许在线识别）")
+                }
                 usingOnDevice = false
                 DiagnosticsLog.write("[ASR] 端侧不可用（" + message + "），改走在线识别")
                 do {
@@ -420,10 +432,15 @@ final class SubtitleGenStore: ObservableObject {
         let snapshot = cues
         Task { @MainActor in
             let texts = snapshot.map { $0.2 }
-            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
-            guard translated.count == snapshot.count else { return }
+            let outcome = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            guard outcome.error == nil, outcome.texts.count == snapshot.count else {
+                if let error = outcome.error {
+                    DiagnosticsLog.write("[翻译] 未生成译文：" + error)
+                }
+                return
+            }
             let cueList = snapshot.map { SubtitleCue(start: $0.0, end: $0.1, text: $0.2) }
-            let vtt = SubtitleTranslationWriter.vtt(from: cueList, translations: translated)
+            let vtt = SubtitleTranslationWriter.vtt(from: cueList, translations: outcome.texts)
             _ = SubtitleCenter.shared.writeTranslatedTrack(named: "asr-zh.vtt", vtt: vtt)
         }
     }

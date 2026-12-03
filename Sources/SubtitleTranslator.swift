@@ -18,15 +18,26 @@ enum TranslationSupport {
 final class SubtitleTranslator: ObservableObject {
     static let shared = SubtitleTranslator()
 
+    struct Outcome {
+        var texts: [String]
+        var error: String?
+    }
+
     @Published var configuration: TranslationSession.Configuration?
+    @Published private(set) var progressText = ""
+    @Published private(set) var lastError: String?
 
     private var pending: [String] = []
-    private var continuation: CheckedContinuation<[String], Never>?
+    private var targetLanguage = "zh-Hans"
+    private var continuation: CheckedContinuation<Outcome, Never>?
 
-    /// 批量翻译；不支持或失败时返回空数组（调用方降级为仅原文）
-    func translate(_ texts: [String], to language: String = "zh-Hans") async -> [String] {
-        guard !texts.isEmpty else { return [] }
+    /// 批量翻译（每批 25 条，串行；失败重试 1 次）
+    func translate(_ texts: [String], to language: String = "zh-Hans") async -> Outcome {
+        guard !texts.isEmpty else { return Outcome(texts: [], error: nil) }
         pending = texts
+        targetLanguage = language
+        progressText = "准备翻译…"
+        lastError = nil
         return await withCheckedContinuation { cont in
             continuation = cont
             configuration = TranslationSession.Configuration(
@@ -41,30 +52,75 @@ final class SubtitleTranslator: ObservableObject {
         defer {
             configuration = nil
             pending = []
+            progressText = ""
         }
         guard !input.isEmpty else {
-            continuation?.resume(returning: [])
+            continuation?.resume(returning: Outcome(texts: [], error: nil))
             continuation = nil
             return
         }
-        var output: [String] = []
+
         do {
             try await session.prepareTranslation()
-            for text in input {
-                if let response = try? await session.translate(text) {
-                    output.append(response.targetText)
+        } catch {
+            let message = friendly(error.localizedDescription)
+            lastError = message
+            DiagnosticsLog.write("[翻译] 语言包不可用：" + message)
+            continuation?.resume(returning: Outcome(texts: [], error: message))
+            continuation = nil
+            return
+        }
+
+        var output: [String] = []
+        output.reserveCapacity(input.count)
+        let batchSize = 25
+        var index = 0
+        while index < input.count {
+            let end = min(index + batchSize, input.count)
+            let batch = Array(input[index..<end])
+            let requests = batch.map { TranslationSession.Request(sourceText: $0) }
+            do {
+                let responses = try await session.translations(from: requests)
+                let texts = responses.map { $0.targetText }
+                if texts.count == batch.count {
+                    output.append(contentsOf: texts)
                 } else {
-                    output.append("")
+                    output.append(contentsOf: texts)
+                    output.append(contentsOf: Array(repeating: "", count: batch.count - texts.count))
+                }
+                index = end
+                progressText = "翻译中 " + String(index) + "/" + String(input.count)
+                DiagnosticsLog.write("[翻译] 进度 " + String(index) + "/" + String(input.count))
+            } catch {
+                // 单批重试一次
+                do {
+                    let responses = try await session.translations(from: requests)
+                    output.append(contentsOf: responses.map { $0.targetText })
+                    index = end
+                } catch {
+                    let message = friendly(error.localizedDescription)
+                    lastError = message
+                    DiagnosticsLog.write("[翻译] 批次失败：" + message)
+                    continuation?.resume(returning: Outcome(texts: [], error: message))
+                    continuation = nil
+                    return
                 }
             }
-        } catch {
-            DiagnosticsLog.write("[翻译] 失败：" + error.localizedDescription)
         }
-        continuation?.resume(returning: output)
+        lastError = nil
+        DiagnosticsLog.write("[翻译] 完成 " + String(output.filter { !$0.isEmpty }.count) + "/" + String(input.count) + " 条")
+        continuation?.resume(returning: Outcome(texts: output, error: nil))
         continuation = nil
-        DiagnosticsLog.write("[翻译] 完成 "
-                             + String(output.filter { !$0.isEmpty }.count)
-                             + "/" + String(input.count) + " 条")
+    }
+
+    private func friendly(_ message: String) -> String {
+        let lower = message.lowercased()
+        if lower.contains("unable to translate") || lower.contains("not installed")
+            || lower.contains("unavailable") || lower.contains("download") {
+            return "缺少离线语言包：请打开「翻译」App 下载对应语言（如 英语→简体中文）后重试"
+        }
+        if lower.contains("cancel") { return "翻译已取消" }
+        return message
     }
 }
 

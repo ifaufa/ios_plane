@@ -205,6 +205,12 @@ struct PlayerView: View {
             guard ttsEnabled else { return }
             SubtitleSpeaker.shared.handle(text: readableSubtitleText())
         }
+        .onChange(of: store.sleepExitRequested) { requested in
+            if requested {
+                store.sleepExitRequested = false
+                dismiss()
+            }
+        }
         .onChange(of: store.isPlaying) { playing in
             if !playing { SubtitleSpeaker.shared.stopAll() }
         }
@@ -660,9 +666,12 @@ struct PlayerView: View {
         guard !cues.isEmpty else { return }
         Task { @MainActor in
             let texts = cues.map { $0.text }
-            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
-            guard translated.count == cues.count else { return }
-            let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: translated)
+            let outcome = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            guard outcome.error == nil, outcome.texts.count == cues.count else {
+                store.loopNotice = outcome.error ?? "翻译未完成"
+                return
+            }
+            let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: outcome.texts)
             _ = SubtitleCenter.shared.writeTranslatedTrack(named: "zh.vtt", vtt: vtt)
         }
     }

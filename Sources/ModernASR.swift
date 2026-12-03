@@ -4,7 +4,7 @@ import AVFoundation
 import Speech
 
 /// 新一代语音识别（iOS 26+ 的 SpeechAnalyzer / SpeechTranscriber）
-/// 与系统的"实时字幕"同一代技术：长音频连续转写、内置断句与标点
+/// 只取最终结果并合并成句：按标点、停顿切分；单句 ≤8 秒、≤2 行
 @available(iOS 26.0, *)
 enum ModernASR {
     struct Cue {
@@ -13,43 +13,81 @@ enum ModernASR {
         let text: String
     }
 
-    static var isAvailable: Bool {
-        if #available(iOS 26.0, *) { return true }
-        return false
-    }
+    static var isAvailable: Bool { true }
 
-    /// 把音频文件整段转写，返回带时间轴的句子
     static func transcribe(audioURL: URL,
                            locale: String,
                            onProgress: @escaping @MainActor (Double) -> Void = { _ in }) async throws -> [Cue] {
-        let localeID = Locale(identifier: locale)
-        let transcriber = SpeechTranscriber(locale: localeID,
+        let transcriber = SpeechTranscriber(locale: Locale(identifier: locale),
                                             transcriptionOptions: [],
-                                            reportingOptions: [.volatileResults],
+                                            reportingOptions: [],
                                             attributeOptions: [.audioTimeRange])
         let analyzer = SpeechAnalyzer(modules: [transcriber])
 
         let file = try AVAudioFile(forReading: audioURL)
         let duration = Double(file.length) / file.fileFormat.sampleRate
-
         try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
 
-        var cues: [Cue] = []
+        var raw: [Cue] = []
         for try await result in transcriber.results {
             let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            let range = result.text.runs.compactMap { run -> CMTimeRange? in
-                run.audioTimeRange
-            }.first
+            let range = result.text.runs.compactMap { $0.audioTimeRange }.first
             let start = range.map { CMTimeGetSeconds($0.start) } ?? 0
             let length = range.map { CMTimeGetSeconds($0.duration) } ?? 2
-            cues.append(Cue(start: max(0, start), end: max(0, start) + max(0.4, length), text: text))
+            raw.append(Cue(start: max(0, start),
+                           end: max(0, start) + max(0.3, length),
+                           text: text))
             if duration > 1 {
-                let progress = min(1, (start + length) / duration)
-                await onProgress(progress)
+                await onProgress(min(1, (start + length) / duration))
             }
         }
-        return cues
+        return merge(raw)
+    }
+
+    /// 合并碎片成可读句子
+    private static func merge(_ input: [Cue]) -> [Cue] {
+        var output: [Cue] = []
+        var bufferText = ""
+        var bufferStart = 0.0
+        var bufferEnd = 0.0
+
+        func flush() {
+            let text = bufferText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                output.append(Cue(start: bufferStart, end: max(bufferEnd, bufferStart + 0.6), text: text))
+            }
+            bufferText = ""
+        }
+
+        for cue in input.sorted(by: { $0.start < $1.start }) {
+            let gap = bufferText.isEmpty ? 0 : cue.start - bufferEnd
+            let tooLong = !bufferText.isEmpty && (cue.end - bufferStart) > 8.0
+            let lineCount = bufferText.components(separatedBy: "\n").count
+            let tooManyChars = bufferText.count > 40 || lineCount >= 2
+
+            if bufferText.isEmpty {
+                bufferStart = cue.start
+                bufferEnd = cue.end
+                bufferText = cue.text
+            } else if gap > 0.6 || tooLong || tooManyChars {
+                flush()
+                bufferStart = cue.start
+                bufferEnd = cue.end
+                bufferText = cue.text
+            } else {
+                bufferText += cue.text
+                bufferEnd = max(bufferEnd, cue.end)
+            }
+
+            // 句末标点 → 立即断句
+            if let last = bufferText.trimmingCharacters(in: .whitespacesAndNewlines).last,
+               "。！？!?…".contains(last) {
+                flush()
+            }
+        }
+        flush()
+        return output
     }
 }
 #endif

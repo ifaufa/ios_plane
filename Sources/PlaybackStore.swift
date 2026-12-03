@@ -622,6 +622,7 @@ final class PlaybackStore: ObservableObject {
     @Published private(set) var sleepRemaining: Int = 0
     @Published private(set) var stopAtEpisodeEnd = false
     @Published var sleepNotice: String?
+    @Published var sleepExitRequested = false
     private var sleepTimer: Timer?
 
     var sleepActive: Bool { sleepDeadline != nil || stopAtEpisodeEnd }
