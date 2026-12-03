@@ -64,11 +64,16 @@ final class SubtitleCenter: ObservableObject {
         let fm = FileManager.default
         let target = subtitleDirectory(for: video)
         var legacy: [URL] = []
-        let old = mediaDirectory(for: video).appendingPathComponent("subtitles", isDirectory: true)
-        legacy.append(old)
-        if !video.fileName.lowercased().hasSuffix(".m3u8") {
-            legacy.append(VideoLibrary.assetsDir.appendingPathComponent("subtitles", isDirectory: true))
+        let assets = VideoLibrary.assetsDir
+        if video.fileName.lowercased().hasSuffix(".m3u8") {
+            let dir = assets.appendingPathComponent((video.fileName as NSString).deletingLastPathComponent)
+            legacy.append(dir.appendingPathComponent("subtitles", isDirectory: true))
+        } else if let dir = video.segmentDirName, !dir.isEmpty {
+            let seg = assets.appendingPathComponent(dir, isDirectory: true)
+            legacy.append(seg.appendingPathComponent("subtitles", isDirectory: true))
         }
+        // 旧的"所有 MP4 共用"目录
+        legacy.append(assets.appendingPathComponent("subtitles", isDirectory: true))
         for dir in legacy where dir.path != target.path {
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             for file in files where SubtitleParser.supportedExtensions.contains(file.pathExtension.lowercased()) {
