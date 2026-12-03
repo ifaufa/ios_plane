@@ -25,6 +25,8 @@ final class SubtitleGenStore: ObservableObject {
 
     private var cancelRequested = false
     private var cues: [(start: Double, end: Double, text: String)] = []
+    private var rawFragments: [CueBuilder.Fragment] = []
+    private var audioDuration: Double = 0
     private var outputURL: URL?
     private var lastFlushCount = 0
 
@@ -73,6 +75,8 @@ final class SubtitleGenStore: ObservableObject {
         stageText = "正在请求语音识别权限…"
         activeVideoID = video.id
         cues = []
+        rawFragments = []
+        audioDuration = 0
         cueCount = 0
         lastFlushCount = 0
         cancelRequested = false
@@ -136,6 +140,16 @@ final class SubtitleGenStore: ObservableObject {
         }
     }
 
+    /// 输出前 5 条示例，便于核对时长与字数
+    private func logSamples() {
+        for cue in cues.prefix(5) {
+            let duration = cue.end - cue.start
+            DiagnosticsLog.write("[ASR] 示例 " + Self.timeText(cue.start) + "–" + Self.timeText(cue.end)
+                                 + String(format: " (%.1fs, %d字) ", duration, cue.text.count)
+                                 + "「" + cue.text + "」")
+        }
+    }
+
     /// 新一代引擎（iOS 26+）
     private func transcribeModern(audioURL: URL, language: String) async throws {
         guard #available(iOS 26.0, *) else {
@@ -146,7 +160,9 @@ final class SubtitleGenStore: ObservableObject {
         let result = try await ModernASR.transcribe(audioURL: audioURL, locale: language) { progress in
             self.state = .running(progress)
         }
-        cues = result.map { ($0.start, $0.end, $0.text) }
+        rawFragments = result.map { CueBuilder.Fragment(start: $0.start, end: $0.end, text: $0.text) }
+        audioDuration = max(audioDuration, rawFragments.map { $0.end }.max() ?? 0)
+        rebuildCues()
         cueCount = cues.count
         flush(force: true)
         guard !cancelRequested else { state = .idle; return }
@@ -222,6 +238,7 @@ final class SubtitleGenStore: ObservableObject {
             throw GenError(message: "音频读取启动失败")
         }
 
+        audioDuration = duration
         let perChunk = 16000 * 40        // 40 秒
         let overlap = 16000 * 1          // 1 秒重叠，避免切断句子
         var pending: [Float] = []
@@ -276,6 +293,7 @@ final class SubtitleGenStore: ObservableObject {
         stageText = ""
         usedModern = false
         DiagnosticsLog.write("[ASR] 完成，共 " + String(cueCount) + " 句，端侧=" + String(usingOnDevice))
+        logSamples()
         translateIfNeeded()
     }
 
@@ -296,6 +314,19 @@ final class SubtitleGenStore: ObservableObject {
         } catch {
             let message = error.localizedDescription
             if Self.isNoSpeech(message) { return }
+            if Self.isRetryable(message) {
+                for attempt in 1...2 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if let segments = try? await requestOnce(chunk: chunk, recognizer: recognizer, onDevice: usingOnDevice) {
+                        append(segments: segments, offset: offset)
+                        flush(force: false)
+                        DiagnosticsLog.write("[ASR] 重试成功（第 " + String(attempt) + " 次）")
+                        return
+                    }
+                }
+                DiagnosticsLog.write("[ASR] 连续失败，跳过该块（" + message + "）")
+                return
+            }
 
             if usingOnDevice, Self.isOnDeviceUnavailable(message) {
                 let allowOnline = (UserDefaults.standard.object(forKey: "asr.allowOnline") as? Bool) ?? true
@@ -334,6 +365,12 @@ final class SubtitleGenStore: ObservableObject {
         let lower = message.lowercased()
         return lower.contains("no speech") || lower.contains("empty recognition")
             || lower.contains("1110") || lower.contains("no recognition")
+    }
+
+    private static func isRetryable(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("retry") || lower.contains("timeout") || lower.contains("timed out")
+            || lower.contains("connection") || lower.contains("network") || lower.contains("1109")
     }
 
     private static func isOnDeviceUnavailable(_ message: String) -> Bool {
@@ -398,9 +435,18 @@ final class SubtitleGenStore: ObservableObject {
         for segment in segments {
             let text = segment.2.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            cues.append((offset + segment.0, offset + segment.1, text))
+            rawFragments.append(CueBuilder.Fragment(start: offset + segment.0,
+                                                    end: offset + segment.1,
+                                                    text: text))
         }
+        rebuildCues()
         cueCount = cues.count
+    }
+
+    /// 统一成句 + 时间轴整形
+    private func rebuildCues() {
+        let built = CueBuilder.build(from: rawFragments, totalDuration: audioDuration)
+        cues = built.map { ($0.start, $0.end, $0.text) }
     }
 
     private func flush(force: Bool) {

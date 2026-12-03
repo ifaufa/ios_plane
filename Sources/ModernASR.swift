@@ -42,7 +42,21 @@ enum ModernASR {
                 await onProgress(min(1, (start + length) / duration))
             }
         }
-        return merge(raw)
+        // 时间轴可靠性检测：nan / 0 / 连续重复 → 按文本比例回退
+        let validRanges = raw.filter { $0.end > $0.start && $0.start.isFinite && $0.end.isFinite }
+        if validRanges.count < max(3, raw.count / 2), duration > 1 {
+            DiagnosticsLog.write("[ASR] 新引擎时间轴不可用，按文本比例分配")
+            var cursor = 0.0
+            var fixed: [Cue] = []
+            let totalChars = max(1, raw.reduce(0) { $0 + $1.text.count })
+            for item in raw {
+                let share = duration * Double(item.text.count) / Double(totalChars)
+                fixed.append(Cue(start: cursor, end: cursor + max(0.5, share), text: item.text))
+                cursor += max(0.5, share)
+            }
+            return fixed
+        }
+        return raw
     }
 
     /// 合并碎片成可读句子
