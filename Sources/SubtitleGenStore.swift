@@ -21,6 +21,7 @@ final class SubtitleGenStore: ObservableObject {
     @Published private(set) var usingOnDevice = true
     @Published private(set) var stageText = ""
     @Published private(set) var usedModern = false
+    private var currentLanguage = "zh-CN"
 
     private var cancelRequested = false
     private var cues: [(start: Double, end: Double, text: String)] = []
@@ -432,7 +433,8 @@ final class SubtitleGenStore: ObservableObject {
         let snapshot = cues
         Task { @MainActor in
             let texts = snapshot.map { $0.2 }
-            let outcome = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            let outcome = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans",
+                                                                    source: String(currentLanguage.prefix(2)))
             guard outcome.error == nil, outcome.texts.count == snapshot.count else {
                 if let error = outcome.error {
                     DiagnosticsLog.write("[翻译] 未生成译文：" + error)

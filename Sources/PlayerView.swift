@@ -660,6 +660,16 @@ struct PlayerView: View {
 
 
     /// 把当前主字幕翻译为中文（写入 zh.vtt 并设为次轨）
+    @ViewBuilder
+    private var translationStatusItem: some View {
+        if #available(iOS 18.0, *) {
+            if let error = SubtitleTranslator.shared.lastError {
+                Text("翻译失败：" + error)
+                    .font(.caption2)
+            }
+        }
+    }
+
     private func translateCurrentSubtitle() {
         guard #available(iOS 18.0, *) else { return }
         let cues = subtitles.primaryCues
@@ -792,6 +802,7 @@ struct PlayerView: View {
                     }
                 }
             }
+            translationStatusItem
             Button("翻译当前字幕为中文") {
                 translateCurrentSubtitle()
             }

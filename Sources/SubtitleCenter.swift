@@ -53,7 +53,7 @@ final class SubtitleCenter: ObservableObject {
     /// 每视频独立的字幕目录（与视频形态无关，避免共用 Assets/subtitles 互相覆盖）
     static func subtitleDirectory(for video: VideoItem) -> URL {
         let dir = VideoLibrary.assetsDir
-            .appendingPathComponent(".subtitles", isDirectory: true)
+            .appendingPathComponent("Subtitles", isDirectory: true)
             .appendingPathComponent(video.id.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -74,6 +74,8 @@ final class SubtitleCenter: ObservableObject {
         }
         // 旧的"所有 MP4 共用"目录
         legacy.append(assets.appendingPathComponent("subtitles", isDirectory: true))
+        // 旧的隐藏目录（点开头，文件 App 不可见）
+        legacy.append(assets.appendingPathComponent(".subtitles", isDirectory: true))
         for dir in legacy where dir.path != target.path {
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             for file in files where SubtitleParser.supportedExtensions.contains(file.pathExtension.lowercased()) {

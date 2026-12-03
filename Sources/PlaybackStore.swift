@@ -770,6 +770,11 @@ final class PlaybackStore: ObservableObject {
         return value.isFinite && value > 0 ? value : 0
     }
 
+    /// 瞬时提示（2.5 秒自动消失）
+    func notifyTransient(_ text: String) {
+        notifyLoop(text)
+    }
+
     private func notifyLoop(_ text: String) {
         loopNotice = text
         Task { @MainActor in

@@ -10,6 +10,27 @@ enum TranslationSupport {
         if #available(iOS 18.0, *) { return true }
         return false
     }
+
+    /// 由字幕文本粗略判断源语言
+    static func guessSource(_ text: String) -> String {
+        var kana = 0, hangul = 0, cyrillic = 0, latin = 0, han = 0
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x3040...0x30FF: kana += 1
+            case 0xAC00...0xD7AF: hangul += 1
+            case 0x0400...0x04FF: cyrillic += 1
+            case 0x41...0x7A: latin += 1
+            case 0x4E00...0x9FFF: han += 1
+            default: break
+            }
+        }
+        if kana > 3 { return "ja" }
+        if hangul > 3 { return "ko" }
+        if cyrillic > 3 { return "ru" }
+        if latin > han { return "en" }
+        if han > 0 { return "zh" }
+        return "en"
+    }
 }
 
 #if canImport(Translation)
@@ -26,24 +47,38 @@ final class SubtitleTranslator: ObservableObject {
     @Published var configuration: TranslationSession.Configuration?
     @Published private(set) var progressText = ""
     @Published private(set) var lastError: String?
+    @Published private(set) var isWorking = false
 
     private var pending: [String] = []
+    private var sourceLanguage = "en"
     private var targetLanguage = "zh-Hans"
     private var continuation: CheckedContinuation<Outcome, Never>?
 
-    /// 批量翻译（每批 25 条，串行；失败重试 1 次）
-    func translate(_ texts: [String], to language: String = "zh-Hans") async -> Outcome {
+    func translate(_ texts: [String],
+                   to language: String = "zh-Hans",
+                   source: String? = nil) async -> Outcome {
         guard !texts.isEmpty else { return Outcome(texts: [], error: nil) }
-        pending = texts
+        guard !isWorking else { return Outcome(texts: [], error: "已有翻译任务在进行") }
+
+        pending = texts.map { String($0.prefix(200)) }
         targetLanguage = language
-        progressText = "准备翻译…"
+        sourceLanguage = source ?? TranslationSupport.guessSource(texts.joined(separator: " "))
         lastError = nil
+        isWorking = true
+        progressText = "准备翻译…"
+        DiagnosticsLog.write("[翻译] 源语言=" + sourceLanguage + " 目标=" + language
+                             + " 条数=" + String(texts.count))
+
         return await withCheckedContinuation { cont in
             continuation = cont
-            configuration = TranslationSession.Configuration(
-                source: nil,
-                target: Locale.Language(identifier: language)
-            )
+            // 先清空再设置，确保 translationTask 每次都会重新启动
+            configuration = nil
+            DispatchQueue.main.async {
+                self.configuration = TranslationSession.Configuration(
+                    source: Locale.Language(identifier: self.sourceLanguage),
+                    target: Locale.Language(identifier: self.targetLanguage)
+                )
+            }
         }
     }
 
@@ -53,6 +88,7 @@ final class SubtitleTranslator: ObservableObject {
             configuration = nil
             pending = []
             progressText = ""
+            isWorking = false
         }
         guard !input.isEmpty else {
             continuation?.resume(returning: Outcome(texts: [], error: nil))
@@ -65,7 +101,7 @@ final class SubtitleTranslator: ObservableObject {
         } catch {
             let message = friendly(error.localizedDescription)
             lastError = message
-            DiagnosticsLog.write("[翻译] 语言包不可用：" + message)
+            DiagnosticsLog.write("[翻译] 准备失败：" + message)
             continuation?.resume(returning: Outcome(texts: [], error: message))
             continuation = nil
             return
@@ -73,7 +109,7 @@ final class SubtitleTranslator: ObservableObject {
 
         var output: [String] = []
         output.reserveCapacity(input.count)
-        let batchSize = 25
+        let batchSize = 8
         var index = 0
         while index < input.count {
             let end = min(index + batchSize, input.count)
@@ -82,29 +118,22 @@ final class SubtitleTranslator: ObservableObject {
             do {
                 let responses = try await session.translations(from: requests)
                 let texts = responses.map { $0.targetText }
-                if texts.count == batch.count {
-                    output.append(contentsOf: texts)
-                } else {
-                    output.append(contentsOf: texts)
+                output.append(contentsOf: texts)
+                if texts.count < batch.count {
                     output.append(contentsOf: Array(repeating: "", count: batch.count - texts.count))
                 }
                 index = end
                 progressText = "翻译中 " + String(index) + "/" + String(input.count)
-                DiagnosticsLog.write("[翻译] 进度 " + String(index) + "/" + String(input.count))
-            } catch {
-                // 单批重试一次
-                do {
-                    let responses = try await session.translations(from: requests)
-                    output.append(contentsOf: responses.map { $0.targetText })
-                    index = end
-                } catch {
-                    let message = friendly(error.localizedDescription)
-                    lastError = message
-                    DiagnosticsLog.write("[翻译] 批次失败：" + message)
-                    continuation?.resume(returning: Outcome(texts: [], error: message))
-                    continuation = nil
-                    return
+                if index % 24 == 0 {
+                    DiagnosticsLog.write("[翻译] 进度 " + String(index) + "/" + String(input.count))
                 }
+            } catch {
+                let message = friendly(error.localizedDescription)
+                lastError = message
+                DiagnosticsLog.write("[翻译] 批次失败（" + String(index) + "）：" + message)
+                continuation?.resume(returning: Outcome(texts: [], error: message))
+                continuation = nil
+                return
             }
         }
         lastError = nil
@@ -115,11 +144,13 @@ final class SubtitleTranslator: ObservableObject {
 
     private func friendly(_ message: String) -> String {
         let lower = message.lowercased()
-        if lower.contains("unable to translate") || lower.contains("not installed")
-            || lower.contains("unavailable") || lower.contains("download") {
-            return "缺少离线语言包：请打开「翻译」App 下载对应语言（如 英语→简体中文）后重试"
+        if lower.contains("not installed") || lower.contains("language pair") {
+            return "缺少离线语言包：请打开「翻译」App 下载对应语言后重试"
         }
         if lower.contains("cancel") { return "翻译已取消" }
+        if lower.contains("unable to translate") {
+            return "翻译失败（源语言可能判断有误）：可在字幕菜单里改「识别语言」后重试"
+        }
         return message
     }
 }
@@ -136,7 +167,6 @@ private struct TranslationHostInner: ViewModifier {
 }
 #endif
 
-/// 把 translationTask 挂到播放器上（低版本原样返回）
 struct TranslationHostModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -157,8 +187,6 @@ extension View {
         modifier(TranslationHostModifier())
     }
 }
-
-// MARK: - 双语字幕写盘
 
 enum SubtitleTranslationWriter {
     static func vtt(from cues: [SubtitleCue], translations: [String]) -> String {

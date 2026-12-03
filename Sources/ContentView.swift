@@ -1571,6 +1571,9 @@ struct EngineSettingsView: View {
                         }
                     }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
+                    NavigationLink("字幕管理") {
+                        SubtitleManagerView()
+                    }
                     Toggle("字幕翻译（离线）", isOn: $featureTranslate)
                     if featureASR {
                         Picker("识别引擎", selection: $asrEngine) {
