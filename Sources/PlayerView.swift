@@ -793,16 +793,7 @@ struct PlayerView: View {
                 }
             }
             Button("翻译当前字幕为中文") {
-                Task { @MainActor in
-                    guard #available(iOS 18.0, *) else { return }
-                    let cues = subtitles.primaryCues
-                    guard !cues.isEmpty else { return }
-                    let texts = cues.map { $0.text }
-                    let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
-                    guard translated.count == cues.count else { return }
-                    let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: translated)
-                    _ = SubtitleCenter.shared.writeTranslatedTrack(named: "zh.vtt", vtt: vtt)
-                }
+                translateCurrentSubtitle()
             }
             .disabled(subtitles.primaryCues.isEmpty || !TranslationSupport.isAvailable)
             Button("加载字幕文件…") { showSubtitleImporter = true }
