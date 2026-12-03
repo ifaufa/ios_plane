@@ -66,8 +66,19 @@ final class SubtitleTranslator: ObservableObject {
         lastError = nil
         isWorking = true
         progressText = "准备翻译…"
-        DiagnosticsLog.write("[翻译] 源语言=" + sourceLanguage + " 目标=" + language
-                             + " 条数=" + String(texts.count))
+        let srcPrefix = String(sourceLanguage.prefix(2))
+        let dstPrefix = String(language.prefix(2))
+        let sameLanguage = srcPrefix == dstPrefix && !language.contains("Hant")
+        DiagnosticsLog.write("[翻译] 源语言=" + srcPrefix + " 目标=" + language
+                             + " 条数=" + String(texts.count)
+                             + " 同语种=" + (sameLanguage ? "是" : "否"))
+        if sameLanguage {
+            isWorking = false
+            progressText = ""
+            let message = "该字幕已是 " + language + "，无需翻译"
+            lastError = message
+            return Outcome(texts: [], error: message)
+        }
 
         return await withCheckedContinuation { cont in
             continuation = cont

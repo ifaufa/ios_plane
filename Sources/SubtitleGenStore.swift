@@ -69,6 +69,7 @@ final class SubtitleGenStore: ObservableObject {
         guard !isRunning else { return }
 
         state = .preparing
+        currentLanguage = language
         stageText = "正在请求语音识别权限…"
         activeVideoID = video.id
         cues = []
@@ -430,6 +431,11 @@ final class SubtitleGenStore: ObservableObject {
     private func translateIfNeeded() {
         guard FeatureFlags.translateEnabled, TranslationSupport.isAvailable, !cues.isEmpty else { return }
         guard #available(iOS 18.0, *) else { return }
+        let sourcePrefix = String(currentLanguage.prefix(2))
+        guard sourcePrefix != "zh" else {
+            DiagnosticsLog.write("[翻译] 跳过：识别语言=" + currentLanguage + " 已是中文")
+            return
+        }
         let snapshot = cues
         Task { @MainActor in
             let texts = snapshot.map { $0.2 }
