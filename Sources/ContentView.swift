@@ -1424,8 +1424,6 @@ struct EngineSettingsView: View {
     @AppStorage("playback.gravity") private var gravityDefault = 0
     @AppStorage("playback.countdownSeconds") private var countdownSeconds = 7
     @AppStorage(FeatureFlags.sleepKey) private var featureSleep = true
-    @AppStorage(FeatureFlags.introOutroKey) private var featureIntro = true
-    @AppStorage(FeatureFlags.introAutoKey) private var featureIntroAuto = true
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
@@ -1563,10 +1561,6 @@ struct EngineSettingsView: View {
                 }
                 Section {
                     Toggle("睡眠定时器", isOn: $featureSleep)
-                    Toggle("片头片尾智能建议", isOn: $featureIntro)
-                    if featureIntro {
-                        Toggle("打开视频时自动分析", isOn: $featureIntroAuto)
-                    }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     Toggle("字幕翻译（离线）", isOn: $featureTranslate)
                     if featureASR {

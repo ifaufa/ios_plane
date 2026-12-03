@@ -246,11 +246,14 @@ final class SubtitleGenStore: ObservableObject {
         translateIfNeeded()
     }
 
-    /// 识别一块 20 秒音频（端侧失败自动回退在线）
+    /// 识别一块 20 秒音频（端侧失败自动回退在线；无语音块静默跳过）
     private func recognize(chunk: [Float],
                            offset: Double,
                            recognizer: SFSpeechRecognizer,
                            language: String) async throws {
+        // 静音预判：能量过低直接跳过，避免系统返回 no speech
+        if isSilent(chunk) { return }
+
         do {
             let segments = try await requestOnce(chunk: chunk,
                                                  recognizer: recognizer,
@@ -259,22 +262,47 @@ final class SubtitleGenStore: ObservableObject {
             flush(force: false)
         } catch {
             let message = error.localizedDescription
-            if usingOnDevice,
-               message.contains("Siri and Dictation") || message.contains("1101") || message.contains("not available") {
+            if Self.isNoSpeech(message) { return }
+
+            if usingOnDevice, Self.isOnDeviceUnavailable(message) {
                 usingOnDevice = false
                 DiagnosticsLog.write("[ASR] 端侧不可用（" + message + "），改走在线识别")
-                let segments = try await requestOnce(chunk: chunk,
-                                                     recognizer: recognizer,
-                                                     onDevice: false)
-                append(segments: segments, offset: offset)
-                flush(force: false)
-                return
-            }
-            if message.contains("No speech") || message.contains("1110") {
-                return   // 该段无语音，跳过
+                do {
+                    let segments = try await requestOnce(chunk: chunk,
+                                                         recognizer: recognizer,
+                                                         onDevice: false)
+                    append(segments: segments, offset: offset)
+                    flush(force: false)
+                    return
+                } catch {
+                    let second = error.localizedDescription
+                    if Self.isNoSpeech(second) { return }
+                    throw GenError(message: friendly(second))
+                }
             }
             throw GenError(message: friendly(message))
         }
+    }
+
+    /// 整块静音判定（RMS 阈值，默认值不开放设置）
+    private func isSilent(_ chunk: [Float]) -> Bool {
+        guard !chunk.isEmpty else { return true }
+        var sum: Double = 0
+        for value in chunk { sum += Double(value) * Double(value) }
+        let rms = (sum / Double(chunk.count)).squareRoot()
+        return rms < 0.0035
+    }
+
+    private static func isNoSpeech(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("no speech") || lower.contains("empty recognition")
+            || lower.contains("1110") || lower.contains("no recognition")
+    }
+
+    private static func isOnDeviceUnavailable(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("siri and dictation") || lower.contains("1101")
+            || lower.contains("not available") || lower.contains("on-device")
     }
 
     private func requestOnce(chunk: [Float],

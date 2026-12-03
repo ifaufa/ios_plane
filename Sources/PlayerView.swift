@@ -36,10 +36,7 @@ struct PlayerView: View {
     @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
     @AppStorage(FeatureFlags.sleepKey) private var sleepFeatureEnabled = true
     @AppStorage(FeatureFlags.asrKey) private var asrFeatureEnabled = true
-    @AppStorage(FeatureFlags.introOutroKey) private var introFeatureEnabled = true
-    @AppStorage(FeatureFlags.introAutoKey) private var introAutoEnabled = false
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
-    @State private var introSuggestion: IntroOutroAnalyzer.Suggestion?
     @State private var showCustomSleep = false
     @State private var customSleepText = ""
 
@@ -128,7 +125,6 @@ struct PlayerView: View {
                 .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
             }
 
-            introSuggestionBanner
 
             if store.isMarkingPoints {
                 HStack(spacing: 8) {
@@ -190,6 +186,11 @@ struct PlayerView: View {
         .sheet(isPresented: $showLoopPanel) {
             LoopRangeSheet(store: store, duration: duration)
         }
+        .sheet(isPresented: $showCustomSleep) {
+            CustomSleepSheet { minutes in
+                store.setSleep(minutes: minutes)
+            }
+        }
         .sheet(isPresented: $showEditor) {
             SegmentEditSheet(playback: store)
         }
@@ -200,9 +201,6 @@ struct PlayerView: View {
         }
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
-        .task(id: store.currentVideo?.id) {
-            await analyzeIntroIfNeeded()
-        }
         .onChange(of: subtitleTime) { _ in
             guard ttsEnabled else { return }
             SubtitleSpeaker.shared.handle(text: readableSubtitleText())
@@ -654,29 +652,6 @@ struct PlayerView: View {
         }
     }
 
-    /// 片头片尾建议条
-    @ViewBuilder
-    private var introSuggestionBanner: some View {
-        if let suggestion = introSuggestion {
-            HStack(spacing: 8) {
-                Image(systemName: "wand.and.stars").font(.caption)
-                Text("建议 片头 " + Self.secondsText(suggestion.intro) + " / 片尾 " + Self.secondsText(suggestion.outro))
-                    .font(.caption2)
-                Button("采纳") { adoptIntroSuggestion(suggestion) }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(.white.opacity(0.22), in: Capsule())
-                Button("忽略") { introSuggestion = nil }
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.black.opacity(0.75), in: Capsule())
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.top, 92)
-        }
-    }
 
     /// 把当前主字幕翻译为中文（写入 zh.vtt 并设为次轨）
     private func translateCurrentSubtitle() {
@@ -701,35 +676,6 @@ struct PlayerView: View {
         return value.isFinite && value > 0 ? value : 0
     }
 
-    private func adoptIntroSuggestion(_ suggestion: IntroOutroAnalyzer.Suggestion) {
-        if let video = store.currentVideo {
-            if suggestion.intro >= 5 {
-                PlaybackPrefs.shared.setIntroLength(suggestion.intro, forTitle: video.title)
-            }
-            if suggestion.outro >= 10 {
-                PlaybackPrefs.shared.setOutroLength(suggestion.outro, forTitle: video.title, refDuration: playerDuration)
-            }
-        }
-        introSuggestion = nil
-        DiagnosticsLog.write("[片头] 已采纳建议")
-    }
-
-    /// 片头片尾建议（仅 MP4；同系列已有设置则跳过）
-    private func analyzeIntroIfNeeded() async {
-        guard introFeatureEnabled, introAutoEnabled,
-              let video = store.currentVideo,
-              video.fileName.lowercased().hasSuffix(".mp4") else { return }
-        let existing = PlaybackPrefs.shared.timing(forTitle: video.title)
-        guard (existing?.introLength ?? 0) < 1 else { return }
-        let url = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
-        let duration = store.player.currentItem?.duration.seconds ?? video.duration
-        guard duration > 120 else { return }
-        guard let suggestion = await IntroOutroAnalyzer.analyze(url: url, duration: duration) else { return }
-        introSuggestion = suggestion
-        DiagnosticsLog.write("[片头] 建议 片头=" + String(format: "%.0f", suggestion.intro)
-                             + "s 片尾=" + String(format: "%.0f", suggestion.outro) + "s")
-    }
-
     private func readableSubtitleText() -> String? {
         let texts = subtitles.texts(at: subtitleTime)
         switch SubtitleSpeaker.trackIndex {
@@ -749,21 +695,6 @@ struct PlayerView: View {
             .multilineTextAlignment(.center)
             .foregroundStyle(subtitles.textColor)
             .padding(.horizontal, subtitles.backgroundIndex == 2 ? 4 : 10)
-            .padding(.vertical, subtitles.backgroundIndex == 2 ? 1 : 4)
-            .background(subtitleBackground)
-            .shadow(color: .black.opacity(0.9), radius: 3, x: 0, y: 1)
-    }
-
-    @ViewBuilder
-    private var subtitleBackground: some View {
-        switch subtitles.backgroundIndex {
-        case 0:
-            Color.clear
-        case 2:
-            Color.clear   // 仅描边效果（靠 shadow 实现）
-        default:
-            RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.55))
-        }
     }
 
     private var subtitleTypes: [UTType] {
@@ -1137,3 +1068,38 @@ private struct LoopRangeSheet: View {
 }
 
 // MARK: - 分片剪辑面板
+// MARK: - 自定义睡眠定时
+
+private struct CustomSleepSheet: View {
+    let onStart: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = "30"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("分钟（1–300）", text: $text)
+                        .keyboardType(.numberPad)
+                } footer: {
+                    Text("倒计时结束会先淡出音量再暂停，不会突然黑屏。")
+                }
+                Section {
+                    Button("开始倒计时") {
+                        let minutes = Int(text.trimmingCharacters(in: .whitespaces)) ?? 30
+                        onStart(min(300, max(1, minutes)))
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("自定义定时")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.height(240)])
+    }
+}
