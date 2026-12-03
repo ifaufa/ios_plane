@@ -1427,6 +1427,7 @@ struct EngineSettingsView: View {
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
+    @AppStorage("asr.engine") private var asrEngine = "legacy"
     @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
@@ -1564,6 +1565,10 @@ struct EngineSettingsView: View {
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     Toggle("字幕翻译（离线）", isOn: $featureTranslate)
                     if featureASR {
+                        Picker("识别引擎", selection: $asrEngine) {
+                            Text("通用（稳定）").tag("legacy")
+                            Text("新一代（iOS 26+）").tag("modern")
+                        }
                         Picker("识别语言", selection: $asrLanguage) {
                             Text("中文（普通话）").tag("zh-CN")
                             Text("英语").tag("en-US")
