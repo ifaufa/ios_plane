@@ -112,7 +112,11 @@ final class SubtitleGenStore: ObservableObject {
                         LocalHLS.stopPlayback()
                     }
                 }
-                try await transcribe(audioURL: audioURL, language: language)
+                if UserDefaults.standard.string(forKey: "asr.engine") == "modern" {
+                    try await transcribeModern(audioURL: audioURL, language: language)
+                } else {
+                    try await transcribe(audioURL: audioURL, language: language)
+                }
             } catch {
                 if cancelRequested {
                     state = .idle
@@ -123,6 +127,25 @@ final class SubtitleGenStore: ObservableObject {
                                      + "（已生成 " + String(cueCount) + " 句）")
             }
         }
+    }
+
+    /// 新一代引擎（iOS 26+）
+    private func transcribeModern(audioURL: URL, language: String) async throws {
+        guard #available(iOS 26.0, *) else {
+            try await transcribe(audioURL: audioURL, language: language)
+            return
+        }
+        state = .running(0)
+        let result = try await ModernASR.transcribe(audioURL: audioURL, locale: language) { progress in
+            self.state = .running(progress)
+        }
+        cues = result.map { ($0.start, $0.end, $0.text) }
+        cueCount = cues.count
+        flush(force: true)
+        guard !cancelRequested else { state = .idle; return }
+        state = .finished
+        DiagnosticsLog.write("[ASR] 新一代引擎完成，共 " + String(cueCount) + " 句")
+        translateIfNeeded()
     }
 
     /// 分片：先导出为临时 m4a（HLS 不能直接 AVAssetReader）
