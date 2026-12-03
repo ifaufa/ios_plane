@@ -2,191 +2,378 @@ import Foundation
 import Speech
 import AVFoundation
 
-/// 自动生成字幕（语音转写）：边识别边写盘，播放器随时可读
+/// 自动生成字幕：音频流式分块识别，覆盖全片；端侧失败自动回退在线
 @MainActor
 final class SubtitleGenStore: ObservableObject {
     static let shared = SubtitleGenStore()
 
     enum State: Equatable {
         case idle
-        case running
+        case preparing
+        case running(Double)     // 0...1
         case finished
         case failed(String)
     }
 
     @Published private(set) var state: State = .idle
-    @Published private(set) var progressText = ""
     @Published private(set) var activeVideoID: UUID?
+    @Published private(set) var cueCount = 0
+    @Published private(set) var usingOnDevice = true
+    @Published private(set) var stageText = ""
 
-    private var task: SFSpeechRecognitionTask?
-    private var recognizer: SFSpeechRecognizer?
-    private var outputURL: URL?
+    private var cancelRequested = false
     private var cues: [(start: Double, end: Double, text: String)] = []
-    private var writtenCount = 0
-    private var startedAt = Date()
+    private var outputURL: URL?
+    private var lastFlushCount = 0
 
     var isRunning: Bool {
-        if case .running = state { return true }
-        return false
+        switch state {
+        case .preparing, .running: return true
+        default: return false
+        }
     }
 
-    /// 该视频是否正在生成（用于"字幕生成中…"占位）
     func isGenerating(for id: UUID?) -> Bool {
         guard let id, isRunning else { return false }
         return activeVideoID == id
     }
 
-    /// 翻译（原文生成完成后统一翻译为中文）
-    private func translateIfNeeded() {
-        guard FeatureFlags.translateEnabled, TranslationSupport.isAvailable else { return }
-        let snapshot = cues
-        guard !snapshot.isEmpty else { return }
-        guard #available(iOS 18.0, *) else { return }
-        Task { @MainActor in
-            let texts = snapshot.map { $0.text }
-            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
-            guard translated.count == snapshot.count else {
-                DiagnosticsLog.write("[翻译] 结果数量不匹配，跳过写盘")
-                return
-            }
-            let cueList = snapshot.map { SubtitleCue(start: $0.start, end: $0.end, text: $0.text) }
-            let vtt = SubtitleTranslationWriter.vtt(from: cueList, translations: translated)
-            _ = SubtitleCenter.shared.writeTranslatedTrack(named: "asr-zh.vtt", vtt: vtt)
-        }
-    }
-
-    var statusText: String {
+    /// 菜单上的文案（让失败/进度可见）
+    var menuTitle: String {
         switch state {
-        case .idle: return ""
-        case .running: return progressText
-        case .finished: return "字幕已生成"
-        case .failed(let message): return message
+        case .idle:
+            return "自动生成字幕（语音转写）"
+        case .preparing:
+            return "准备音频…"
+        case .running(let progress):
+            return stageText.isEmpty
+                ? "生成中 " + String(Int(progress * 100)) + "%…"
+                : stageText
+        case .finished:
+            return "已生成（" + String(cueCount) + " 句）"
+        case .failed(let message):
+            return "生成失败：" + message
         }
     }
 
-    // MARK: - 开始 / 取消
+    // MARK: - 入口
 
     func start(video: VideoItem, localURL: URL, language: String) {
         guard FeatureFlags.asrEnabled else {
-            state = .failed("「自动生成字幕」已在设置中关闭")
+            state = .failed("已在设置中关闭")
             return
         }
         guard !isRunning else { return }
-        guard video.fileName.lowercased().hasSuffix(".mp4") else {
-            state = .failed("分片视频请先转 MP4，再生成字幕")
-            return
-        }
+
+        state = .preparing
+        stageText = "正在请求语音识别权限…"
+        activeVideoID = video.id
+        cues = []
+        cueCount = 0
+        lastFlushCount = 0
+        cancelRequested = false
 
         SFSpeechRecognizer.requestAuthorization { status in
             Task { @MainActor in
                 guard status == .authorized else {
-                    self.state = .failed("未授权语音识别：设置 → 隐私 → 语音识别")
+                    self.state = .failed("未授权语音识别")
+                    DiagnosticsLog.write("[ASR] 未授权语音识别")
                     return
                 }
-                self.begin(video: video, localURL: localURL, language: language)
-            }
-        }
-    }
-
-    private func begin(video: VideoItem, localURL: URL, language: String) {
-        let dir = localURL.deletingLastPathComponent().appendingPathComponent("subtitles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let out = dir.appendingPathComponent("asr-original.vtt")
-
-        cues = []
-        writtenCount = 0
-        outputURL = out
-        activeVideoID = video.id
-        startedAt = Date()
-        state = .running
-        progressText = "准备识别…"
-
-        let locale = Locale(identifier: language)
-        let reco = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
-        recognizer = reco
-        guard let reco else {
-            state = .failed("当前设备不支持该语言的识别")
-            return
-        }
-
-        let request = SFSpeechURLRecognitionRequest(url: localURL)
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        // 端侧优先；不支持时自动走在线（用户已允许在线降级）
-        if reco.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-        if #available(iOS 16.0, *) {
-            request.addsPunctuation = true
-        }
-
-        DiagnosticsLog.write("[ASR] 开始生成字幕 语言=" + language
-                             + " 端侧=" + String(request.requiresOnDeviceRecognition))
-
-        task = reco.recognitionTask(with: request) { [weak self] result, error in
-            Task { @MainActor in
-                self?.handle(result: result, error: error)
+                self.run(video: video, localURL: localURL, language: language)
             }
         }
     }
 
     func cancel() {
-        task?.cancel()
-        task = nil
-        if case .running = state {
+        cancelRequested = true
+        if isRunning {
             state = .idle
-            progressText = ""
-            DiagnosticsLog.write("[ASR] 用户取消，已保留已生成部分")
+            stageText = ""
+            DiagnosticsLog.write("[ASR] 用户取消，已保留 " + String(cueCount) + " 句")
         }
     }
 
-    // MARK: - 结果处理
+    // MARK: - 主流程
 
-    private func handle(result: SFSpeechRecognitionResult?, error: Error?) {
-        if let error {
-            let message = error.localizedDescription
-            if cues.isEmpty {
-                state = .failed("识别失败：" + message)
-            } else {
-                state = .finished
-                progressText = "已生成 \(cues.count) 句"
+    private func run(video: VideoItem, localURL: URL, language: String) {
+        outputURL = SubtitleCenter.subtitleDirectory(for: video)
+            .appendingPathComponent("asr-original.vtt")
+
+        Task { @MainActor in
+            do {
+                stageText = "正在准备音频…"
+                let audioURL = try await resolveAudioURL(video: video, localURL: localURL)
+                defer {
+                    if audioURL != localURL {
+                        try? FileManager.default.removeItem(at: audioURL)
+                    }
+                    if video.fileName.lowercased().hasSuffix(".m3u8") {
+                        LocalHLS.stopPlayback()
+                    }
+                }
+                try await transcribe(audioURL: audioURL, language: language)
+            } catch {
+                if cancelRequested {
+                    state = .idle
+                } else {
+                    state = .failed(error.localizedDescription)
+                }
+                DiagnosticsLog.write("[ASR] 失败：" + error.localizedDescription
+                                     + "（已生成 " + String(cueCount) + " 句）")
             }
-            DiagnosticsLog.write("[ASR] 结束（" + message + "）已生成 "
-                                 + String(cues.count) + " 句")
+        }
+    }
+
+    /// 分片：先导出为临时 m4a（HLS 不能直接 AVAssetReader）
+    private func resolveAudioURL(video: VideoItem, localURL: URL) async throws -> URL {
+        if video.fileName.lowercased().hasSuffix(".mp4") {
+            return localURL
+        }
+        guard video.fileName.lowercased().hasSuffix(".m3u8") else {
+            throw GenError(message: "该条目没有可识别的音频")
+        }
+        let playlist = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
+        let httpURL = try LocalHLS.playbackURL(playlistURL: playlist)
+        let asset = AVURLAsset(url: httpURL)
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("asr-" + video.id.uuidString + ".m4a")
+        try? FileManager.default.removeItem(at: temp)
+        try await exportAudio(asset: asset, to: temp)
+        DiagnosticsLog.write("[ASR] 已抽出音频 " + temp.lastPathComponent)
+        return temp
+    }
+
+    private func exportAudio(asset: AVURLAsset, to url: URL) async throws {
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw GenError(message: "无法创建音频导出器")
+        }
+        session.outputURL = url
+        session.outputFileType = .m4a
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously {
+                cont.resume()
+            }
+        }
+        if session.status != .completed {
+            throw GenError(message: session.error?.localizedDescription ?? "音频导出失败")
+        }
+    }
+
+    // MARK: - 识别
+
+    private func transcribe(audioURL: URL, language: String) async throws {
+        let asset = AVURLAsset(url: audioURL)
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
+            throw GenError(message: "音频轨读取失败")
+        }
+        let duration = (try? await asset.load(.duration))?.seconds ?? 0
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language)) else {
+            throw GenError(message: "设备不支持该语言识别")
+        }
+        usingOnDevice = recognizer.supportsOnDeviceRecognition
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1
+        ]
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw GenError(message: "无法读取音频") }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw GenError(message: "音频读取启动失败")
+        }
+
+        let perChunk = 16000 * 20        // 20 秒
+        var pending: [Float] = []
+        var chunkStart: Double = 0
+        var processed: Double = 0
+
+        while !cancelRequested, let sample = output.copyNextSampleBuffer() {
+            if let block = CMSampleBufferGetDataBuffer(sample) {
+                var length = 0
+                var total = 0
+                var pointer: UnsafeMutablePointer<Int8>?
+                if CMBlockBufferGetDataPointer(block, atOffset: 0,
+                                               lengthAtOffsetOut: &length,
+                                               totalLengthOut: &total,
+                                               dataPointerOut: &pointer) == noErr,
+                   let base = pointer {
+                    let count = total / MemoryLayout<Float>.size
+                    base.withMemoryRebound(to: Float.self, capacity: count) { p in
+                        pending.append(contentsOf: UnsafeBufferPointer(start: p, count: count))
+                    }
+                }
+            }
+            CMSampleBufferInvalidate(sample)
+
+            while pending.count >= perChunk, !cancelRequested {
+                let chunk = Array(pending.prefix(perChunk))
+                pending.removeFirst(perChunk)
+                try await recognize(chunk: chunk,
+                                    offset: chunkStart,
+                                    recognizer: recognizer,
+                                    language: language)
+                chunkStart += Double(perChunk) / 16000.0
+                processed = chunkStart
+                let progress = duration > 1 ? min(1, processed / duration) : 0
+                state = .running(progress)
+            }
+        }
+        if !cancelRequested, !pending.isEmpty {
+            try await recognize(chunk: pending,
+                                offset: chunkStart,
+                                recognizer: recognizer,
+                                language: language)
+        }
+        reader.cancelReading()
+
+        guard !cancelRequested else {
+            state = .idle
             return
         }
+        flush(force: true)
+        state = .finished
+        stageText = ""
+        DiagnosticsLog.write("[ASR] 完成，共 " + String(cueCount) + " 句，端侧=" + String(usingOnDevice))
+        translateIfNeeded()
+    }
 
-        if let result {
-            cues = result.bestTranscription.segments.compactMap { segment in
-                let text = segment.substring.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, text.count >= 1 else { return nil }
-                return (segment.timestamp, segment.timestamp + max(0.5, segment.duration), text)
+    /// 识别一块 20 秒音频（端侧失败自动回退在线）
+    private func recognize(chunk: [Float],
+                           offset: Double,
+                           recognizer: SFSpeechRecognizer,
+                           language: String) async throws {
+        do {
+            let segments = try await requestOnce(chunk: chunk,
+                                                 recognizer: recognizer,
+                                                 onDevice: usingOnDevice)
+            append(segments: segments, offset: offset)
+            flush(force: false)
+        } catch {
+            let message = error.localizedDescription
+            if usingOnDevice,
+               message.contains("Siri and Dictation") || message.contains("1101") || message.contains("not available") {
+                usingOnDevice = false
+                DiagnosticsLog.write("[ASR] 端侧不可用（" + message + "），改走在线识别")
+                let segments = try await requestOnce(chunk: chunk,
+                                                     recognizer: recognizer,
+                                                     onDevice: false)
+                append(segments: segments, offset: offset)
+                flush(force: false)
+                return
             }
-            let elapsed = Date().timeIntervalSince(startedAt)
-            progressText = "已识别 \(cues.count) 句 · 用时 \(Int(elapsed))s"
-            if result.isFinal {
-                state = .finished
-                writeIfNeeded(force: true)
-                DiagnosticsLog.write("[ASR] 完成，共 " + String(cues.count) + " 句")
-                translateIfNeeded()
-            } else if cues.count - writtenCount >= 8 {
-                writeIfNeeded(force: true)
+            if message.contains("No speech") || message.contains("1110") {
+                return   // 该段无语音，跳过
+            }
+            throw GenError(message: friendly(message))
+        }
+    }
+
+    private func requestOnce(chunk: [Float],
+                             recognizer: SFSpeechRecognizer,
+                             onDevice: Bool) async throws -> [(Double, Double, String)] {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition, onDevice {
+            request.requiresOnDeviceRecognition = true
+        }
+        if #available(iOS 16.0, *) {
+            request.addsPunctuation = true
+        }
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                   sampleRate: 16000,
+                                   channels: 1,
+                                   interleaved: false)!
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: AVAudioFrameCount(chunk.count)) else {
+            throw GenError(message: "音频缓冲创建失败")
+        }
+        buffer.frameLength = AVAudioFrameCount(chunk.count)
+        if let target = buffer.floatChannelData?[0] {
+            chunk.withUnsafeBufferPointer { source in
+                target.update(from: source.baseAddress!, count: chunk.count)
+            }
+        }
+        request.append(buffer)
+        request.endAudio()
+
+        return try await withCheckedThrowingContinuation { cont in
+            var resumed = false
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                guard !resumed else { return }
+                if let error {
+                    resumed = true
+                    cont.resume(throwing: error)
+                    return
+                }
+                guard let result, result.isFinal else { return }
+                resumed = true
+                cont.resume(returning: result.bestTranscription.segments.map {
+                    ($0.timestamp, $0.timestamp + max(0.4, $0.duration), $0.substring)
+                })
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
+                guard !resumed else { return }
+                resumed = true
+                task.cancel()
+                cont.resume(throwing: GenError(message: "识别超时"))
             }
         }
     }
 
-    private func writeIfNeeded(force: Bool) {
+    private func append(segments: [(Double, Double, String)], offset: Double) {
+        for segment in segments {
+            let text = segment.2.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            cues.append((offset + segment.0, offset + segment.1, text))
+        }
+        cueCount = cues.count
+    }
+
+    private func flush(force: Bool) {
         guard let url = outputURL, !cues.isEmpty else { return }
-        guard force || cues.count - writtenCount >= 8 else { return }
+        guard force || cues.count - lastFlushCount >= 5 else { return }
         var text = "WEBVTT\n\n"
         for cue in cues {
             text += Self.timeText(cue.start) + " --> " + Self.timeText(cue.end) + "\n"
             text += cue.text + "\n\n"
         }
         try? text.write(to: url, atomically: true, encoding: .utf8)
-        writtenCount = cues.count
-        if isRunning {
-            SubtitleCenter.shared.refresh()
+        lastFlushCount = cues.count
+        SubtitleCenter.shared.refresh()
+    }
+
+    private func friendly(_ message: String) -> String {
+        if message.contains("Siri and Dictation") {
+            return "系统听写未开启（设置 → 通用 → 键盘 → 听写）"
+        }
+        if message.contains("1109") { return "网络异常，请重试" }
+        if message.contains("201") || message.contains("203") { return "语音识别受限，请检查权限" }
+        if message.contains("Empty recognition") { return "未识别到有效语音（可换语言重试）" }
+        return message
+    }
+
+    // MARK: - 翻译
+
+    private func translateIfNeeded() {
+        guard FeatureFlags.translateEnabled, TranslationSupport.isAvailable, !cues.isEmpty else { return }
+        guard #available(iOS 18.0, *) else { return }
+        let snapshot = cues
+        Task { @MainActor in
+            let texts = snapshot.map { $0.2 }
+            let translated = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
+            guard translated.count == snapshot.count else { return }
+            let cueList = snapshot.map { SubtitleCue(start: $0.0, end: $0.1, text: $0.2) }
+            let vtt = SubtitleTranslationWriter.vtt(from: cueList, translations: translated)
+            _ = SubtitleCenter.shared.writeTranslatedTrack(named: "asr-zh.vtt", vtt: vtt)
         }
     }
 
@@ -199,7 +386,8 @@ final class SubtitleGenStore: ObservableObject {
         return String(format: "%02d:%02d:%02d.%03d", h, m, s, f)
     }
 
-    static func dump() {
-        DiagnosticsLog.write("[ASR] 状态 " + String(describing: SubtitleGenStore.shared.state))
+    struct GenError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
     }
 }

@@ -40,6 +40,8 @@ struct PlayerView: View {
     @AppStorage(FeatureFlags.introAutoKey) private var introAutoEnabled = false
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
     @State private var introSuggestion: IntroOutroAnalyzer.Suggestion?
+    @State private var showCustomSleep = false
+    @State private var customSleepText = ""
 
     private static let clockDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -198,7 +200,7 @@ struct PlayerView: View {
         }
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
-        .task(id: store.videoID) {
+        .task(id: store.currentVideo?.id) {
             await analyzeIntroIfNeeded()
         }
         .onChange(of: subtitleTime) { _ in
@@ -346,9 +348,8 @@ struct PlayerView: View {
                     Menu {
                         Button("15 分钟") { store.setSleep(minutes: 15) }
                         Button("30 分钟") { store.setSleep(minutes: 30) }
-                        Button("45 分钟") { store.setSleep(minutes: 45) }
                         Button("60 分钟") { store.setSleep(minutes: 60) }
-                        Button("90 分钟") { store.setSleep(minutes: 90) }
+                        Button("自定义…") { showCustomSleep = true }
                         Divider()
                         Button("本集结束后停止") { store.setSleepUntilEndOfEpisode() }
                         if store.sleepActive {
@@ -356,10 +357,16 @@ struct PlayerView: View {
                             Button("取消定时", role: .destructive) { store.cancelSleep() }
                         }
                     } label: {
-                        Image(systemName: store.sleepActive ? "moon.zzz.fill" : "moon.zzz")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 28, height: 28)
+                        HStack(spacing: 4) {
+                            Image(systemName: store.sleepActive ? "moon.zzz.fill" : "moon.zzz")
+                                .font(.caption)
+                            if store.sleepActive, store.sleepRemaining > 0 {
+                                Text(Self.sleepRemainingText(store.sleepRemaining))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                        }
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(height: 28)
                     }
                 }
                 gravityMenu
@@ -685,6 +692,10 @@ struct PlayerView: View {
         }
     }
 
+    private static func sleepRemainingText(_ seconds: Int) -> String {
+        seconds >= 60 ? String(seconds / 60) + " 分后停" : String(max(0, seconds)) + " 秒后停"
+    }
+
     private var playerDuration: Double {
         let value = store.player.currentItem?.duration.seconds ?? 0
         return value.isFinite && value > 0 ? value : 0
@@ -825,7 +836,7 @@ struct PlayerView: View {
                     let language = UserDefaults.standard.string(forKey: "asr.language") ?? "zh-CN"
                     SubtitleGenStore.shared.start(video: video, localURL: url, language: language)
                 } label: {
-                    Text(subtitleGen.isRunning ? "正在生成字幕…" : "自动生成字幕（语音转写）")
+                    Text(subtitleGen.menuTitle)
                 }
                 .disabled(subtitleGen.isRunning || store.currentVideo == nil)
             }
@@ -1126,4 +1137,3 @@ private struct LoopRangeSheet: View {
 }
 
 // MARK: - 分片剪辑面板
-

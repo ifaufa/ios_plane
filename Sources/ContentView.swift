@@ -1425,7 +1425,7 @@ struct EngineSettingsView: View {
     @AppStorage("playback.countdownSeconds") private var countdownSeconds = 7
     @AppStorage(FeatureFlags.sleepKey) private var featureSleep = true
     @AppStorage(FeatureFlags.introOutroKey) private var featureIntro = true
-    @AppStorage(FeatureFlags.introAutoKey) private var featureIntroAuto = false
+    @AppStorage(FeatureFlags.introAutoKey) private var featureIntroAuto = true
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
@@ -1580,7 +1580,7 @@ struct EngineSettingsView: View {
                 } header: {
                     Text("智能与辅助")
                 } footer: {
-                    Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），开启「自动分析」后打开视频会在后台给出建议。自动生成字幕：优先设备本地识别，语言不支持时走在线。字幕翻译：使用系统离线翻译（iOS 17.4+），译文显示为第二行。")
+                    Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\\n\\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\\n\\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
                 }
                 Section {
                     Toggle("启用视频编辑功能", isOn: $editEnabled)

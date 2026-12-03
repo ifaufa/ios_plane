@@ -50,6 +50,36 @@ final class SubtitleCenter: ObservableObject {
         return assets
     }
 
+    /// 每视频独立的字幕目录（与视频形态无关，避免共用 Assets/subtitles 互相覆盖）
+    static func subtitleDirectory(for video: VideoItem) -> URL {
+        let dir = VideoLibrary.assetsDir
+            .appendingPathComponent(".subtitles", isDirectory: true)
+            .appendingPathComponent(video.id.uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 旧位置（分片目录内 subtitles/ 或 Assets/subtitles）里复制到新目录，旧文件保留
+    static func migrateLegacySubtitles(for video: VideoItem) {
+        let fm = FileManager.default
+        let target = subtitleDirectory(for: video)
+        var legacy: [URL] = []
+        let old = mediaDirectory(for: video).appendingPathComponent("subtitles", isDirectory: true)
+        legacy.append(old)
+        if !video.fileName.lowercased().hasSuffix(".m3u8") {
+            legacy.append(VideoLibrary.assetsDir.appendingPathComponent("subtitles", isDirectory: true))
+        }
+        for dir in legacy where dir.path != target.path {
+            let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for file in files where SubtitleParser.supportedExtensions.contains(file.pathExtension.lowercased()) {
+                let destination = target.appendingPathComponent(file.lastPathComponent)
+                guard !fm.fileExists(atPath: destination.path) else { continue }
+                if (try? fm.copyItem(at: file, to: destination)) != nil {
+                    DiagnosticsLog.write("[字幕] 迁移 " + file.lastPathComponent + " → .subtitles/" + video.id.uuidString)
+                }
+            }
+        }
+    }
     /// 打开视频时准备字幕（自动匹配同名/目录内文件）
     private static let offSentinel = "__off__"
 
@@ -63,7 +93,8 @@ final class SubtitleCenter: ObservableObject {
         }
         currentVideoID = video.id
         currentVideo = video
-        rescan(directory: mediaDirectory(for: video))
+        Self.migrateLegacySubtitles(for: video)
+        rescan(directory: Self.subtitleDirectory(for: video))
 
         let defaults = UserDefaults.standard
         let primaryKey = "subtitle.sel.\(video.id.uuidString)"
@@ -101,7 +132,7 @@ final class SubtitleCenter: ObservableObject {
     @discardableResult
     func writeTranslatedTrack(named name: String, vtt: String) -> Bool {
         guard let video = currentVideo else { return false }
-        let dir = mediaDirectory(for: video).appendingPathComponent("subtitles", isDirectory: true)
+        let dir = Self.subtitleDirectory(for: video)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent(name)
         do {
@@ -110,7 +141,8 @@ final class SubtitleCenter: ObservableObject {
             DiagnosticsLog.write("[翻译] 写入译文失败：" + error.localizedDescription)
             return false
         }
-        rescan(directory: mediaDirectory(for: video))
+        Self.migrateLegacySubtitles(for: video)
+        rescan(directory: Self.subtitleDirectory(for: video))
         if let track = tracks.first(where: { $0.fileName == "subtitles/" + name }) {
             selectSecondary(track)
             DiagnosticsLog.write("[翻译] 已生成译文轨 " + name)
@@ -123,7 +155,8 @@ final class SubtitleCenter: ObservableObject {
     func refresh() {
         guard let id = currentVideoID,
               let video = SegmentEditStore.shared.library?.items.first(where: { $0.id == id }) else { return }
-        rescan(directory: mediaDirectory(for: video))
+        Self.migrateLegacySubtitles(for: video)
+        rescan(directory: Self.subtitleDirectory(for: video))
         if primary == nil, let first = tracks.first { primary = first }
     }
 
@@ -192,7 +225,7 @@ final class SubtitleCenter: ObservableObject {
               let video = SegmentEditStore.shared.library?.items.first(where: { $0.id == videoID }) else {
             return false
         }
-        let dir = mediaDirectory(for: video).appendingPathComponent("subtitles", isDirectory: true)
+        let dir = Self.subtitleDirectory(for: video)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let destination = dir.appendingPathComponent(url.lastPathComponent)
         try? FileManager.default.removeItem(at: destination)
@@ -202,7 +235,8 @@ final class SubtitleCenter: ObservableObject {
             DiagnosticsLog.write("[字幕] 导入失败：" + error.localizedDescription)
             return false
         }
-        rescan(directory: mediaDirectory(for: video))
+        Self.migrateLegacySubtitles(for: video)
+        rescan(directory: Self.subtitleDirectory(for: video))
         if let track = tracks.first(where: { $0.fileName == "subtitles/" + url.lastPathComponent }) {
             selectPrimary(track)
         }
