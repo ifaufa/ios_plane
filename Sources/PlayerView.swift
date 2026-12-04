@@ -779,33 +779,9 @@ struct PlayerView: View {
             }
 
             Divider()
-            Menu("字号") {
-                Button("小") { subtitles.fontSizeIndex = 0; subtitles.persistStyle() }
-                Button("中") { subtitles.fontSizeIndex = 1; subtitles.persistStyle() }
-                Button("大") { subtitles.fontSizeIndex = 2; subtitles.persistStyle() }
-            }
-            Menu("位置") {
-                Button("底部") { subtitles.positionIndex = 0; subtitles.persistStyle() }
-                Button("居中") { subtitles.positionIndex = 1; subtitles.persistStyle() }
-            }
-            Menu("背景") {
-                Button("无") { subtitles.backgroundIndex = 0; subtitles.persistStyle() }
-                Button("半透明") { subtitles.backgroundIndex = 1; subtitles.persistStyle() }
-                Button("描边") { subtitles.backgroundIndex = 2; subtitles.persistStyle() }
-            }
-            Menu("颜色") {
-                Button("白色") { subtitles.colorIndex = 0; subtitles.persistStyle() }
-                Button("黄色") { subtitles.colorIndex = 1; subtitles.persistStyle() }
-                Button("青色") { subtitles.colorIndex = 2; subtitles.persistStyle() }
-                Button("绿色") { subtitles.colorIndex = 3; subtitles.persistStyle() }
-                Button("粉色") { subtitles.colorIndex = 4; subtitles.persistStyle() }
-            }
-            Menu("时间偏移") {
-                Button("−0.5 秒") { subtitles.adjustOffset(-0.5) }
-                Button("−0.1 秒") { subtitles.adjustOffset(-0.1) }
-                Button("+0.1 秒") { subtitles.adjustOffset(0.1) }
-                Button("+0.5 秒") { subtitles.adjustOffset(0.5) }
-            }
+            // 字号 / 颜色 / 背景 / 位置 统一在「字幕样式（主/次）」面板里设置
+            Button("字幕偏移 −0.5 秒") { subtitles.adjustOffset(-0.5) }
+            Button("字幕偏移 +0.5 秒") { subtitles.adjustOffset(0.5) }
             Divider()
             Button {
                 ttsEnabled.toggle()
