@@ -21,7 +21,8 @@ enum CueBuilder {
     static func build(from input: [Fragment], totalDuration: Double) -> [Fragment] {
         guard !input.isEmpty else { return [] }
         let sorted = input
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { Fragment(start: $0.start, end: $0.end, text: sanitize($0.text)) }
+            .filter { !$0.text.isEmpty }
             .sorted { $0.start < $1.start }
 
         // ① 合并成句
@@ -53,7 +54,7 @@ enum CueBuilder {
                     end = item.end
                     text = item.text
                 } else {
-                    text += item.text
+                    text += stripLeadingPunctuation(item.text)
                     end = max(end, item.end)
                 }
             }
@@ -111,6 +112,26 @@ enum CueBuilder {
             fixed.append(item)
         }
         return fixed
+    }
+
+    /// 去首尾空白、压缩重复标点
+    static func sanitize(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "，，+", with: "，", options: .regularExpression)
+        text = text.replacingOccurrences(of: "。。+", with: "。", options: .regularExpression)
+        text = stripLeadingPunctuation(text)
+        return text
+    }
+
+    /// 去掉开头的标点（避免"下一段以逗号开头"）
+    static func stripLeadingPunctuation(_ raw: String) -> String {
+        let punctuation = CharacterSet(charactersIn: "，,、；;：:。.！!？?…· ")
+        var text = raw
+        while let first = text.unicodeScalars.first, punctuation.contains(first) {
+            text.removeFirst()
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// 按标点/长度切分长句（每段 ≤24 字）

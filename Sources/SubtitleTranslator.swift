@@ -53,6 +53,7 @@ final class SubtitleTranslator: ObservableObject {
     private var sourceLanguage = "en"
     private var targetLanguage = "zh-Hans"
     private var continuation: CheckedContinuation<Outcome, Never>?
+    private var sessionStarted = false
 
     func translate(_ texts: [String],
                    to language: String = "zh-Hans",
@@ -82,6 +83,7 @@ final class SubtitleTranslator: ObservableObject {
 
         return await withCheckedContinuation { cont in
             continuation = cont
+            sessionStarted = false
             // 先清空再设置，确保 translationTask 每次都会重新启动
             configuration = nil
             DispatchQueue.main.async {
@@ -90,10 +92,24 @@ final class SubtitleTranslator: ObservableObject {
                     target: Locale.Language(identifier: self.targetLanguage)
                 )
             }
+            // 看门狗：8 秒内会话未启动 → 复位，避免永久卡在「已有任务在进行」
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard self.continuation != nil, !self.sessionStarted else { return }
+                let message = "翻译会话未能启动，请重试"
+                self.lastError = message
+                self.isWorking = false
+                self.progressText = ""
+                self.configuration = nil
+                self.continuation?.resume(returning: Outcome(texts: [], error: message))
+                self.continuation = nil
+                DiagnosticsLog.write("[翻译] 看门狗触发：会话未启动")
+            }
         }
     }
 
     func run(session: TranslationSession) async {
+        sessionStarted = true
         let input = pending
         defer {
             configuration = nil

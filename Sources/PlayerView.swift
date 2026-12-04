@@ -198,6 +198,8 @@ struct PlayerView: View {
         .onChange(of: store.videoID) { _ in
             // 连播切集：播放器不重建，需要重新准备该集的字幕
             SubtitleCenter.shared.prepare(for: store.currentVideo)
+            // 字幕生成状态跟随视频：切走后旧视频的"生成中/已生成"不再显示
+            SubtitleGenStore.shared.resetIfNeeded(for: store.currentVideo?.id)
         }
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
@@ -678,7 +680,7 @@ struct PlayerView: View {
             let texts = cues.map { $0.text }
             let outcome = await SubtitleTranslator.shared.translate(texts, to: "zh-Hans")
             guard outcome.error == nil, outcome.texts.count == cues.count else {
-                store.loopNotice = outcome.error ?? "翻译未完成"
+                store.notifyTransient(outcome.error ?? "翻译未完成")
                 return
             }
             let vtt = SubtitleTranslationWriter.vtt(from: cues, translations: outcome.texts)

@@ -93,6 +93,23 @@ final class SubtitleGenStore: ObservableObject {
         }
     }
 
+    /// 切换视频时清理（正在生成则停止并保留已生成部分）
+    func resetIfNeeded(for id: UUID?) {
+        if isRunning {
+            if activeVideoID != id {
+                cancel()
+                DiagnosticsLog.write("[ASR] 切换视频，已停止生成（保留已生成部分）")
+            }
+            return
+        }
+        if activeVideoID != id {
+            state = .idle
+            stageText = ""
+            cueCount = 0
+            activeVideoID = nil
+        }
+    }
+
     func cancel() {
         cancelRequested = true
         if isRunning {
@@ -115,9 +132,6 @@ final class SubtitleGenStore: ObservableObject {
                 defer {
                     if audioURL != localURL {
                         try? FileManager.default.removeItem(at: audioURL)
-                    }
-                    if video.fileName.lowercased().hasSuffix(".m3u8") {
-                        LocalHLS.stopPlayback()
                     }
                 }
                 let enginePref = UserDefaults.standard.string(forKey: "asr.engine") ?? "auto"
@@ -172,7 +186,7 @@ final class SubtitleGenStore: ObservableObject {
         translateIfNeeded()
     }
 
-    /// 分片：先导出为临时 m4a（HLS 不能直接 AVAssetReader）
+    /// 分片：离线抽 ADTS 音频（不经过本地 HTTP 服务，避免与播放冲突）
     private func resolveAudioURL(video: VideoItem, localURL: URL) async throws -> URL {
         if video.fileName.lowercased().hasSuffix(".mp4") {
             return localURL
@@ -180,31 +194,48 @@ final class SubtitleGenStore: ObservableObject {
         guard video.fileName.lowercased().hasSuffix(".m3u8") else {
             throw GenError(message: "该条目没有可识别的音频")
         }
-        let playlist = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
-        let httpURL = try LocalHLS.playbackURL(playlistURL: playlist)
-        let asset = AVURLAsset(url: httpURL)
+        let playlistURL = VideoLibrary.assetsDir.appendingPathComponent(video.fileName)
+        let dir = playlistURL.deletingLastPathComponent()
+        guard let entries = HLSEditor.parsePlaylist(playlistURL), !entries.isEmpty else {
+            throw GenError(message: "该分片无法生成字幕，请先转 MP4（播放列表不可读）")
+        }
         let temp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("asr-" + video.id.uuidString + ".m4a")
+            .appendingPathComponent("asr-" + video.id.uuidString + ".aac")
         try? FileManager.default.removeItem(at: temp)
-        try await exportAudio(asset: asset, to: temp)
-        DiagnosticsLog.write("[ASR] 已抽出音频 " + temp.lastPathComponent)
-        return temp
-    }
-
-    private func exportAudio(asset: AVURLAsset, to url: URL) async throws {
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-            throw GenError(message: "无法创建音频导出器")
+        FileManager.default.createFile(atPath: temp.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: temp) else {
+            throw GenError(message: "无法创建临时音频文件")
         }
-        session.outputURL = url
-        session.outputFileType = .m4a
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            session.exportAsynchronously {
-                cont.resume()
+        var totalBytes = 0
+        var totalDuration: Double = 0
+        var audioFrames = 0
+        for entry in entries {
+            totalDuration += entry.duration
+            let url = dir.appendingPathComponent(entry.uri)
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let demuxer = TSDemuxer()
+            demuxer.quiet = true
+            demuxer.onAudioFrame = { raw, _ in
+                guard !raw.isEmpty else { return }
+                handle.write(raw)
+                totalBytes += raw.count
+                audioFrames += 1
             }
+            demuxer.consume(data)
+            demuxer.finish()
         }
-        if session.status != .completed {
-            throw GenError(message: session.error?.localizedDescription ?? "音频导出失败")
+        try? handle.close()
+        guard totalBytes > 1024 else {
+            try? FileManager.default.removeItem(at: temp)
+            DiagnosticsLog.write("[ASR] 分片音频抽取失败：段=" + String(entries.count) + " 字节=" + String(totalBytes))
+            throw GenError(message: "该分片无法生成字幕，请先转 MP4（未能抽取到音频）")
         }
+        audioDuration = totalDuration
+        DiagnosticsLog.write("[ASR] 分片音频 段=" + String(entries.count)
+                             + " 音频帧=" + String(audioFrames)
+                             + " 字节=" + String(totalBytes)
+                             + " 时长=" + String(format: "%.1f", totalDuration) + "s")
+        return temp
     }
 
     // MARK: - 识别
