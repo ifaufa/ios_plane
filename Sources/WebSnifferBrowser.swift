@@ -111,6 +111,9 @@ struct Candidate: Identifiable, Equatable {
         urlDraft.trimmingCharacters(in: .whitespacesAndNewlines) != url.absoluteString
     }
 
+    /// 来源页签标题（多页签时用于区分候选来源）
+    var sourceTabTitle: String?
+
     var subtitle: String {
         switch state {
         case .checking:
@@ -266,6 +269,10 @@ final class BrowserModel: NSObject, ObservableObject {
         let view = WKWebView(frame: .zero, configuration: config)
         AdBlocker.shared.installRules(on: controller)
         controller.add(self, name: "adblock")
+        controller.add(self, name: "tablink")
+        controller.addUserScript(WKUserScript(source: Self.linkScript,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
         controller.add(self, name: "sniff")
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -294,6 +301,7 @@ final class BrowserModel: NSObject, ObservableObject {
                 guard let self else { return }
                 guard let tab = self.tabs.tabs.first(where: { $0.webView === sender }) else { return }
                 tab.url = sender.url
+                self.tabs.noteURL(sender.url, tabID: tab.id)
                 guard sender === self.webView else { return }
                 self.currentURL = sender.url?.absoluteString ?? ""
             }
@@ -369,8 +377,8 @@ final class BrowserModel: NSObject, ObservableObject {
         webView.load(request)
     }
 
-    func goBack() { webView.goBack() }
-    func goForward() { webView.goForward() }
+    func goBack() { if webView.canGoBack { webView.goBack() } else { tabs.goBack() } }
+    func goForward() { if webView.canGoForward { webView.goForward() } else { tabs.goForward() } }
     func reload() { webView.reload() }
 
     // MARK: 候选管理
@@ -791,6 +799,27 @@ final class BrowserModel: NSObject, ObservableObject {
         }
     }
 
+    /// 长按链接 → 在新页签打开
+    static let linkScript = """
+    (function(){
+      try {
+        var timer = null;
+        document.addEventListener('touchstart', function(e){
+          var el = e.target;
+          while (el && el.tagName !== 'A') { el = el.parentNode; }
+          if (!el || !el.href) { return; }
+          var href = el.href;
+          timer = setTimeout(function(){
+            try { window.webkit.messageHandlers.tablink.postMessage(href); } catch (err) {}
+            timer = null;
+          }, 650);
+        }, true);
+        document.addEventListener('touchend', function(){ if (timer) { clearTimeout(timer); timer = null; } }, true);
+        document.addEventListener('touchmove', function(){ if (timer) { clearTimeout(timer); timer = null; } }, true);
+      } catch (err) {}
+    })();
+    """
+
     private static let hookScript = """
     (function(){
       try {
@@ -917,6 +946,15 @@ extension BrowserModel: WKScriptMessageHandler {
             }
             return
         }
+        if message.name == "tablink", let text = message.body as? String,
+           let url = URL(string: text) {
+            DispatchQueue.main.async {
+                if self.tabs.newTab(url: url) {
+                    DiagnosticsLog.write("[页签] 长按链接在新页签打开 " + text)
+                }
+            }
+            return
+        }
         guard message.name == "sniff", let url = message.body as? String else { return }
         DispatchQueue.main.async {
             if Self.isSubtitleURL(url) {
@@ -925,6 +963,10 @@ extension BrowserModel: WKScriptMessageHandler {
                 }
             } else {
                 self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true)
+                let tabTitle = self.tabs.activeTab?.title
+                for index in self.candidates.indices where self.candidates[index].sourceTabTitle == nil {
+                    self.candidates[index].sourceTabTitle = tabTitle
+                }
             }
         }
     }

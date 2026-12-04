@@ -313,3 +313,62 @@ struct BrowserTabBar: View {
         }
     }
 }
+extension BrowserTabsEngine {
+    /// 暂停某页签内的媒体（切走/休眠前调用，避免多个页签同时出声）
+    func pauseMedia(_ tab: BrowserTab?) {
+        guard let view = tab?.webView else { return }
+        view.evaluateJavaScript("(function(){try{var m=document.querySelectorAll('video,audio');for(var i=0;i<m.length;i++){try{m[i].pause();}catch(e){}}}catch(e){}})();",
+                                completionHandler: nil)
+    }
+
+    /// 自建导航栈：后退
+    func goBack() {
+        guard let tab = activeTab, let view = tab.webView else { return }
+        if view.canGoBack {
+            view.goBack()
+            return
+        }
+        guard tab.stackIndex > 0, tab.stack.indices.contains(tab.stackIndex - 1) else { return }
+        tab.stackIndex -= 1
+        let url = tab.stack[tab.stackIndex]
+        view.load(URLRequest(url: url))
+        DiagnosticsLog.write("[页签] 后退（自建栈） " + (url.host ?? "-"))
+    }
+
+    /// 自建导航栈：前进
+    func goForward() {
+        guard let tab = activeTab, let view = tab.webView else { return }
+        if view.canGoForward {
+            view.goForward()
+            return
+        }
+        guard tab.stackIndex >= 0, tab.stack.indices.contains(tab.stackIndex + 1) else { return }
+        tab.stackIndex += 1
+        let url = tab.stack[tab.stackIndex]
+        view.load(URLRequest(url: url))
+        DiagnosticsLog.write("[页签] 前进（自建栈） " + (url.host ?? "-"))
+    }
+
+    /// 记录当前页 URL 到自建栈（由 BrowserModel 的 KVO 调用）
+    func noteURL(_ url: URL?, tabID: UUID) {
+        guard let url, let tab = tabs.first(where: { $0.id == tabID }) else { return }
+        tab.push(url)
+        persist()
+    }
+
+    /// 内存诊断统计
+    func recordStats() {
+        let available = Self.availableMemoryMB()
+        let d = UserDefaults.standard
+        let minValue = d.object(forKey: "browser.mem.min") as? Int ?? available
+        if available > 0, available < minValue { d.set(available, forKey: "browser.mem.min") }
+        d.set(available, forKey: "browser.mem.last")
+        d.set(Date(), forKey: "browser.mem.sampledAt")
+    }
+
+    func bumpDowngradeCount() {
+        let d = UserDefaults.standard
+        let count = d.integer(forKey: "browser.mem.downgrades") + 1
+        d.set(count, forKey: "browser.mem.downgrades")
+    }
+}
