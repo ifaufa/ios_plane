@@ -786,7 +786,7 @@ final class PlaybackStore: ObservableObject {
         player.pause()
         expectsPlaying = false
         if let video = currentVideo, position.isFinite, position > 0 {
-            PlaybackPrefs.shared.setPosition(position, forTitle: video.title)
+            SegmentEditStore.shared.library?.updateProgress(id: video.id, seconds: position)
             DiagnosticsLog.write("[定时] 已保存进度 " + Self.timeText(position))
         }
         sleepExitRequested = true
