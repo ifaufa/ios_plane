@@ -27,7 +27,6 @@ final class BrowserTab: ObservableObject, Identifiable {
 }
 
 /// 页签管理：上限 1–6、内存感知休眠、会话持久化、诊断日志
-@MainActor
 final class BrowserTabsEngine: ObservableObject {
     static let maxTabsKey = "browser.maxTabs"
     static let tabsKey = "browser.tabs.v1"
