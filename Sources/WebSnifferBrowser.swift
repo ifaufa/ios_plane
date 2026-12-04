@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import Combine
 import AVFoundation
 
 // MARK: - 候选
@@ -160,10 +161,13 @@ final class BrowserModel: NSObject, ObservableObject {
     @Published var currentURL: String = ""
     @Published var pageTitle: String = ""
 
-    let webView: WKWebView
+    private(set) var webView: WKWebView
+    /// 页签引擎（多页签 + 内存休眠）
+    let tabs = BrowserTabsEngine()
     private var pollTimer: Timer?
     private var observations: [NSKeyValueObservation] = []
     private var isTornDown = false
+    private var cancellables: Set<AnyCancellable> = []
 
     // MARK: - 历史记录
 
@@ -222,43 +226,89 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     override init() {
+        // 占位 WebView（随后由页签引擎替换为活跃页签的视图）
+        webView = WKWebView(frame: .zero)
+        super.init()
+
+        tabs.makeWebView = { [weak self] id in
+            self?.makeTabWebView(id: id) ?? WKWebView(frame: .zero)
+        }
+        tabs.objectWillChange.sink { [weak self] _ in
+            guard let self else { return }
+            DispatchQueue.main.async { self.objectWillChange.send() }
+        }.store(in: &cancellables)
+        if let first = tabs.bootstrap() {
+            webView = first
+        } else {
+            webView = makeTabWebView(id: UUID())
+        }
+        loadHistory()
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.pollResourceEntries()
+        }
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tabs.evaluateMemory() }
+        }
+    }
+
+    /// 为某个页签创建独立 WebView（配置、钩子、代理、观察者）
+    func makeTabWebView(id: UUID) -> WKWebView {
         let config = WKWebViewConfiguration()
         let controller = WKUserContentController()
         controller.addUserScript(WKUserScript(source: Self.hookScript,
                                               injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false))
         config.userContentController = controller
-        // 广告拦截：DOM 脚本 + 网络规则（模块内部会按总开关决定是否安装）
         AdBlocker.shared.installScript(on: controller)
-        webView = WKWebView(frame: .zero, configuration: config)
-        super.init()
 
+        let view = WKWebView(frame: .zero, configuration: config)
         AdBlocker.shared.installRules(on: controller)
         controller.add(self, name: "adblock")
         controller.add(self, name: "sniff")
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        loadHistory()
-        webView.allowsBackForwardNavigationGestures = true
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.allowsBackForwardNavigationGestures = true
         let defaultUA = RequestSettings.defaultProfile?.userAgent ?? ""
-        webView.customUserAgent = defaultUA.isEmpty ? nil : defaultUA
+        view.customUserAgent = defaultUA.isEmpty ? nil : defaultUA
 
-        observations.append(webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.progress = view.estimatedProgress }
+        observations.append(view.observe(\.estimatedProgress, options: [.new]) { [weak self] sender, _ in
+            DispatchQueue.main.async {
+                guard let self, sender === self.webView else { return }
+                self.progress = sender.estimatedProgress
+            }
         })
-        observations.append(webView.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.isLoading = view.isLoading }
+        observations.append(view.observe(\.isLoading, options: [.new]) { [weak self] sender, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let tab = self.tabs.tabs.first(where: { $0.webView === sender }) {
+                    tab.isLoading = sender.isLoading
+                }
+                guard sender === self.webView else { return }
+                self.isLoading = sender.isLoading
+            }
         })
-        observations.append(webView.observe(\.url, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.currentURL = view.url?.absoluteString ?? "" }
+        observations.append(view.observe(\.url, options: [.new]) { [weak self] sender, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let tab = self.tabs.tabs.first(where: { $0.webView === sender }) else { return }
+                tab.url = sender.url
+                guard sender === self.webView else { return }
+                self.currentURL = sender.url?.absoluteString ?? ""
+            }
         })
-        observations.append(webView.observe(\.title, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.pageTitle = view.title ?? "" }
+        observations.append(view.observe(\.title, options: [.new]) { [weak self] sender, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let tab = self.tabs.tabs.first(where: { $0.webView === sender }) else { return }
+                let text = sender.title ?? ""
+                if !text.isEmpty { tab.title = text }
+                guard sender === self.webView else { return }
+                self.pageTitle = text
+            }
         })
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-            self?.pollResourceEntries()
-        }
+        return view
     }
 
     deinit {
@@ -275,24 +325,25 @@ final class BrowserModel: NSObject, ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
 
-        webView.stopLoading()
-        webView.pauseAllMediaPlayback(completionHandler: nil)
-        webView.evaluateJavaScript("""
-        (function(){
-          try {
-            var media = document.querySelectorAll('video,audio');
-            for (var i = 0; i < media.length; i++) {
-              try { media[i].pause(); media[i].removeAttribute('src'); media[i].load(); } catch (e) {}
-            }
-          } catch (e) {}
-        })();
-        """, completionHandler: nil)
-
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        // 断开 BrowserModel ↔ WKUserContentController 的强引用环
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "sniff")
-        webView.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        // 所有页签一起收尾（停播、断引用、清空页面）
+        for tab in tabs.tabs {
+            guard let view = tab.webView else { continue }
+            view.stopLoading()
+            view.pauseAllMediaPlayback(completionHandler: nil)
+            view.evaluateJavaScript("""
+            (function(){
+              try {
+                var media = document.querySelectorAll('video,audio');
+                for (var i = 0; i < media.length; i++) {
+                  try { media[i].pause(); media[i].removeAttribute('src'); media[i].load(); } catch (e) {}
+                }
+              } catch (e) {}
+            })();
+            """, completionHandler: nil)
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "sniff")
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "adblock")
+        }
+        tabs.teardownAll()
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -916,8 +967,14 @@ struct WebSnifferBrowser: View {
             ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 addressBar
+                BrowserTabBar(engine: model.tabs) {
+                    if !model.tabs.newTab(url: nil) {
+                        toast = "最多 " + String(model.tabs.maxTabs) + " 个页签"
+                    }
+                }
                 ZStack(alignment: .top) {
                     WebViewContainer(webView: model.webView)
+                        .id(model.tabs.activeID)
                     if model.isLoading {
                         ProgressView(value: model.progress)
                             .progressViewStyle(.linear)

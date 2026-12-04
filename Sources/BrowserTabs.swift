@@ -1,0 +1,316 @@
+import Foundation
+import SwiftUI
+import WebKit
+
+/// 单个页签
+final class BrowserTab: ObservableObject, Identifiable {
+    let id = UUID()
+    @Published var webView: WKWebView?
+    @Published var url: URL?
+    @Published var title: String = "新页签"
+    @Published var isLoading = false
+
+    var scrollY: Double = 0
+    var lastUsedAt = Date()
+    /// 自建导航栈（休眠后仍可后退/前进）
+    var stack: [URL] = []
+    var stackIndex: Int = -1
+
+    var isSleeping: Bool { webView == nil }
+
+    func push(_ url: URL) {
+        if stackIndex >= 0, stackIndex < stack.count, stack[stackIndex] == url { return }
+        stack = Array(stack.prefix(stackIndex + 1))
+        stack.append(url)
+        stackIndex = stack.count - 1
+    }
+}
+
+/// 页签管理：上限 1–6、内存感知休眠、会话持久化、诊断日志
+@MainActor
+final class BrowserTabsEngine: ObservableObject {
+    static let maxTabsKey = "browser.maxTabs"
+    static let tabsKey = "browser.tabs.v1"
+    static let memoryGuardKey = "browser.memoryGuard"
+
+    @Published private(set) var tabs: [BrowserTab] = []
+    @Published private(set) var activeID: UUID?
+
+    /// 由 BrowserModel 提供 WebView 工厂
+    var makeWebView: ((UUID) -> WKWebView)?
+
+    var maxTabs: Int {
+        let raw = UserDefaults.standard.object(forKey: Self.maxTabsKey) as? Int ?? 3
+        return min(6, max(1, raw))
+    }
+
+    var memoryGuardEnabled: Bool {
+        (UserDefaults.standard.object(forKey: Self.memoryGuardKey) as? Bool) ?? true
+    }
+
+    var activeTab: BrowserTab? {
+        guard let activeID else { return nil }
+        return tabs.first { $0.id == activeID }
+    }
+
+    var activeWebView: WKWebView? { activeTab?.webView }
+
+    // MARK: - 生命周期
+
+    /// 恢复上次会话（只加载活跃页签，其余休眠），否则新建一个
+    func bootstrap() -> WKWebView? {
+        let saved = Self.loadSavedURLs()
+        if saved.isEmpty {
+            _ = newTab(url: nil)
+        } else {
+            for (index, text) in saved.enumerated() {
+                guard let url = URL(string: text) else { continue }
+                let tab = BrowserTab()
+                tab.url = url
+                tab.title = url.host ?? "页签"
+                tabs.append(tab)
+                if index == 0 {
+                    activeID = tab.id
+                    wake(tab)
+                }
+            }
+            if activeID == nil, let first = tabs.first {
+                activeID = first.id
+                wake(first)
+            }
+        }
+        evaluateMemory()
+        logState()
+        return activeWebView
+    }
+
+    @discardableResult
+    func newTab(url: URL?) -> Bool {
+        guard tabs.count < maxTabs else {
+            DiagnosticsLog.write("[页签] 已达上限 " + String(maxTabs) + " 个，无法新建")
+            return false
+        }
+        let tab = BrowserTab()
+        tab.url = url
+        tab.title = url?.host ?? "新页签"
+        tabs.append(tab)
+        activeID = tab.id
+        wake(tab)
+        if let url { tab.webView?.load(URLRequest(url: url)) }
+        persist()
+        logState()
+        return true
+    }
+
+    func close(_ id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let tab = tabs[index]
+        teardown(tab)
+        tabs.remove(at: index)
+        if activeID == id {
+            let next = tabs.indices.contains(index) ? tabs[index] : tabs.last
+            if let next {
+                activeID = next.id
+                wake(next)
+            } else {
+                activeID = nil
+            }
+        }
+        persist()
+        logState()
+        DiagnosticsLog.write("[页签] 关闭 " + tab.title)
+    }
+
+    func activate(_ id: UUID) {
+        guard id != activeID, let tab = tabs.first(where: { $0.id == id }) else { return }
+        activeTab?.lastUsedAt = Date()
+        activeID = id
+        wake(tab)
+        tab.lastUsedAt = Date()
+        evaluateMemory()
+        logState()
+    }
+
+    // MARK: - 休眠 / 唤醒
+
+    func wake(_ tab: BrowserTab) {
+        guard tab.webView == nil else { return }
+        guard let make = makeWebView else { return }
+        let view = make(tab.id)
+        tab.webView = view
+        if let url = tab.url {
+            var request = URLRequest(url: url)
+            for (key, value) in RequestSettings.headers(for: url) {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            view.load(request)
+        }
+        DiagnosticsLog.write("[页签] 唤醒 " + (tab.url?.host ?? "-"))
+    }
+
+    func sleep(_ tab: BrowserTab) {
+        guard tab.id != activeID, let view = tab.webView else { return }
+        view.evaluateJavaScript("window.scrollY") { value, _ in
+            if let number = value as? NSNumber { tab.scrollY = number.doubleValue }
+        }
+        view.stopLoading()
+        view.pauseAllMediaPlayback(completionHandler: nil)
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        tab.url = tab.url
+        tab.webView = nil
+        DiagnosticsLog.write("[页签] 休眠 " + (tab.url?.host ?? "-") + "（释放 WebView）")
+    }
+
+    /// 按可用内存决定"活页签"上限，超出则按最久未用休眠
+    func evaluateMemory() {
+        guard memoryGuardEnabled else { return }
+        let available = Self.availableMemoryMB()
+        let liveCap: Int
+        switch available {
+        case 1200...: liveCap = min(maxTabs, 6)
+        case 700..<1200: liveCap = min(maxTabs, 5)
+        case 500..<700: liveCap = min(maxTabs, 4)
+        case 300..<500: liveCap = min(maxTabs, 3)
+        case 150..<300: liveCap = min(maxTabs, 2)
+        default: liveCap = 1
+        }
+        let live = tabs.filter { $0.webView != nil }
+        guard live.count > liveCap else { return }
+        let casualties = live
+            .filter { $0.id != activeID }
+            .sorted { $0.lastUsedAt < $1.lastUsedAt }
+        for tab in casualties.prefix(live.count - liveCap) {
+            sleep(tab)
+        }
+        DiagnosticsLog.write("[页签] 内存降档 可用=" + String(available) + "MB 上限=" + String(liveCap))
+    }
+
+    static func availableMemoryMB() -> Int {
+        let bytes = os_proc_available_memory()
+        return bytes > 0 ? Int(bytes / 1_048_576) : 0
+    }
+
+    // MARK: - 诊断与持久化
+
+    func logState() {
+        let live = tabs.filter { !$0.isSleeping }.count
+        DiagnosticsLog.write("[页签] 总数=" + String(tabs.count)
+                             + " 活跃=" + String(live)
+                             + " 休眠=" + String(tabs.count - live)
+                             + " 可用内存=" + String(Self.availableMemoryMB()) + "MB"
+                             + " 上限=" + String(maxTabs))
+    }
+
+    func persist() {
+        let urls = tabs.compactMap { $0.url?.absoluteString }
+        UserDefaults.standard.set(urls, forKey: Self.tabsKey)
+    }
+
+    static func loadSavedURLs() -> [String] {
+        (UserDefaults.standard.array(forKey: tabsKey) as? [String]) ?? []
+    }
+
+    func teardownAll() {
+        for tab in tabs { teardown(tab) }
+    }
+
+    private func teardown(_ tab: BrowserTab) {
+        guard let view = tab.webView else { return }
+        view.stopLoading()
+        view.pauseAllMediaPlayback(completionHandler: nil)
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        tab.webView = nil
+    }
+}
+
+// MARK: - 页签条
+
+struct BrowserTabBar: View {
+    @ObservedObject var engine: BrowserTabsEngine
+    let onNew: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(engine.tabs) { tab in
+                        chip(tab)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            Button {
+                onNew()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 30, height: 30)
+            }
+            .disabled(engine.tabs.count >= engine.maxTabs)
+            .padding(.trailing, 6)
+        }
+        .frame(height: 36)
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private func chip(_ tab: BrowserTab) -> some View {
+        let isActive = tab.id == engine.activeID
+        HStack(spacing: 4) {
+            if tab.isSleeping {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+            Text(tab.title.isEmpty ? "新页签" : tab.title)
+                .font(.caption2)
+                .lineLimit(1)
+                .frame(maxWidth: 120, alignment: .leading)
+            Button {
+                engine.close(tab.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(isActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
+                    in: Capsule())
+        .overlay(Capsule().stroke(isActive ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+        .contentShape(Capsule())
+        .onTapGesture { engine.activate(tab.id) }
+        .contextMenu {
+            Button {
+                engine.activate(tab.id)
+                engine.activeWebView?.reload()
+            } label: {
+                Label("重新加载", systemImage: "arrow.clockwise")
+            }
+            Button {
+                UIPasteboard.general.string = tab.url?.absoluteString
+            } label: {
+                Label("复制链接", systemImage: "doc.on.doc")
+            }
+            .disabled(tab.url == nil)
+            Divider()
+            Button(role: .destructive) {
+                let others = engine.tabs.filter { $0.id != tab.id }
+                for other in others { engine.close(other.id) }
+            } label: {
+                Label("关闭其他页签", systemImage: "xmark.circle")
+            }
+            .disabled(engine.tabs.count < 2)
+            Button(role: .destructive) {
+                for item in engine.tabs { engine.close(item.id) }
+            } label: {
+                Label("关闭全部页签", systemImage: "xmark.rectangle")
+            }
+        }
+    }
+}

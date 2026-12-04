@@ -1424,6 +1424,8 @@ struct EngineSettingsView: View {
     @AppStorage("playback.gravity") private var gravityDefault = 0
     @AppStorage("playback.countdownSeconds") private var countdownSeconds = 7
     @AppStorage(FeatureFlags.sleepKey) private var featureSleep = true
+    @AppStorage(BrowserTabsEngine.maxTabsKey) private var browserMaxTabs = 3
+    @AppStorage(BrowserTabsEngine.memoryGuardKey) private var browserMemoryGuard = true
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
@@ -1563,6 +1565,8 @@ struct EngineSettingsView: View {
                     Text("开启后，播放时会把当前字幕用系统语音读出来（离线合成）。排队模式不会漏句但可能略微滞后；打断模式始终紧跟画面。朗读期间会临时压低视频音量，读完平滑恢复。若中文无声，请到 设置 → 辅助功能 → 朗读内容 → 声音 下载中文语音。")
                 }
                 Section {
+                    Stepper("浏览器最多页签：" + String(browserMaxTabs), value: $browserMaxTabs, in: 1...6)
+                    Toggle("页签内存保护（自动休眠不常用页签）", isOn: $browserMemoryGuard)
                     Toggle("睡眠定时器", isOn: $featureSleep)
                     if featureSleep {
                         Picker("定时到点行为", selection: $sleepExit) {
