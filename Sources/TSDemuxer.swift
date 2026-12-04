@@ -19,6 +19,8 @@ final class TSDemuxer {
 
     var onVideoFrame: ((_ avcc: Data, _ pts: Int64, _ dts: Int64, _ isKey: Bool, _ isRef: Bool, _ poc: Int?) -> Void)?
     var onAudioFrame: ((_ raw: Data, _ pts: Int64) -> Void)?
+    /// 完整 ADTS 帧（含 7/9 字节头），可直接拼接成 .aac 文件
+    var onADTSFrame: ((_ frame: Data, _ pts: Int64) -> Void)?
     var onInfo: ((VideoInfo?, AudioInfo?) -> Void)?
     var onError: ((String) -> Void)?
 
@@ -553,6 +555,7 @@ final class TSDemuxer {
             let raw = Data(bytes[(index + headerSize)..<(index + frameLength)])
             let framePTS = pts >= 0 ? pts + Int64(frameIndex) * 1024 * 90000 / Int64(max(1, audioRate)) : -1
             onAudioFrame?(raw, framePTS)
+            onADTSFrame?(Data(bytes[index..<(index + frameLength)]), framePTS)
             frameIndex += 1
             index += frameLength
         }

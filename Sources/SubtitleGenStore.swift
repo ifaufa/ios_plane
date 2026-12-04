@@ -171,8 +171,18 @@ final class SubtitleGenStore: ObservableObject {
             return
         }
         state = .running(0)
-        let result = try await ModernASR.transcribe(audioURL: audioURL, locale: language) { progress in
-            self.state = .running(progress)
+        let result: [ModernASR.Cue]
+        do {
+            result = try await ModernASR.transcribe(audioURL: audioURL, locale: language) { progress in
+                self.state = .running(progress)
+            }
+        } catch {
+            // 新引擎读不了该容器 → 回退通用引擎，并给出可自动消失的提示
+            DiagnosticsLog.write("[ASR] 新引擎无法读取该音频，回退通用引擎：" + error.localizedDescription)
+            rawFragments = []
+            PlaybackStore.shared.notifyTransient("新引擎不支持该音频，已回退通用引擎")
+            try await transcribe(audioURL: audioURL, language: language)
+            return
         }
         rawFragments = result.map { CueBuilder.Fragment(start: $0.start, end: $0.end, text: $0.text) }
         audioDuration = max(audioDuration, rawFragments.map { $0.end }.max() ?? 0)
@@ -209,16 +219,21 @@ final class SubtitleGenStore: ObservableObject {
         var totalBytes = 0
         var totalDuration: Double = 0
         var audioFrames = 0
+        var processed = 0
         for entry in entries {
             totalDuration += entry.duration
             let url = dir.appendingPathComponent(entry.uri)
+            processed += 1
+            if processed % 200 == 0 {
+                DiagnosticsLog.write("[ASR] 抽取音频 " + String(processed) + "/" + String(entries.count))
+            }
             guard let data = try? Data(contentsOf: url) else { continue }
             let demuxer = TSDemuxer()
             demuxer.quiet = true
-            demuxer.onAudioFrame = { raw, _ in
-                guard !raw.isEmpty else { return }
-                handle.write(raw)
-                totalBytes += raw.count
+            demuxer.onADTSFrame = { frame, _ in
+                guard !frame.isEmpty else { return }
+                handle.write(frame)
+                totalBytes += frame.count
                 audioFrames += 1
             }
             demuxer.consume(data)
@@ -230,11 +245,22 @@ final class SubtitleGenStore: ObservableObject {
             DiagnosticsLog.write("[ASR] 分片音频抽取失败：段=" + String(entries.count) + " 字节=" + String(totalBytes))
             throw GenError(message: "该分片无法生成字幕，请先转 MP4（未能抽取到音频）")
         }
+        // 音频自检（不播放、不出声：只做轨道探测）
+        let probe = AVURLAsset(url: temp)
+        guard let tracks = try? await probe.loadTracks(withMediaType: .audio),
+              tracks.first != nil else {
+            try? FileManager.default.removeItem(at: temp)
+            DiagnosticsLog.write("[ASR] 音频自检失败：无法识别音轨 字节=" + String(totalBytes))
+            throw GenError(message: "分片音频格式不受支持，请先转 MP4")
+        }
+        let probedDuration = (try? await probe.load(.duration))?.seconds ?? 0
+
         audioDuration = totalDuration
         DiagnosticsLog.write("[ASR] 分片音频 段=" + String(entries.count)
                              + " 音频帧=" + String(audioFrames)
                              + " 字节=" + String(totalBytes)
-                             + " 时长=" + String(format: "%.1f", totalDuration) + "s")
+                             + " 时长=" + String(format: "%.1f", totalDuration) + "s"
+                             + " 自检=" + String(format: "%.1f", probedDuration) + "s")
         return temp
     }
 
