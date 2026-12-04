@@ -463,8 +463,31 @@ final class BrowserModel: NSObject, ObservableObject {
             if inspect { startInspect(id) }
         }
 
+        if summary.added > 0 {
+            tagCandidatesWithActiveTab()
+            DiagnosticsLog.write("[候选] 来源页签=" + activeTabTag() + " 新增=" + String(summary.added) + " 条")
+        }
         if changed { sortCandidates() }
         return summary
+    }
+
+    /// 当前页签的标签（标题 → 域名 → "页签 N"）
+    func activeTabTag() -> String {
+        if let tab = tabs.activeTab {
+            let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty, title != "新页签" { return title }
+            if let host = tab.url?.host, !host.isEmpty { return host }
+        }
+        let index = (tabs.tabs.firstIndex { $0.id == tabs.activeID } ?? 0) + 1
+        return "页签 " + String(index)
+    }
+
+    /// 给还没有来源标签的候选补上当前页签
+    func tagCandidatesWithActiveTab() {
+        let tag = activeTabTag()
+        for index in candidates.indices where (candidates[index].sourceTabTitle ?? "").isEmpty {
+            candidates[index].sourceTabTitle = tag
+        }
     }
 
     /// 是否字幕文件地址
@@ -1443,6 +1466,12 @@ private struct CandidateSheet: View {
 
     private var tabTitles: [String] {
         var seen: [String] = []
+        for tab in model.tabs.tabs {
+            let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty, title != "新页签", !seen.contains(title) {
+                seen.append(title)
+            }
+        }
         for candidate in model.candidates {
             if let title = candidate.sourceTabTitle, !title.isEmpty, !seen.contains(title) {
                 seen.append(title)
@@ -1520,7 +1549,7 @@ private struct CandidateSheet: View {
                         Text("字幕").tag(2)
                     }
                     .pickerStyle(.segmented)
-                    if !tabTitles.isEmpty {
+                    if model.tabs.tabs.count > 1, !tabTitles.isEmpty {
                         Picker("来源页签", selection: $tabFilter) {
                             Text("全部页签").tag("")
                             ForEach(tabTitles, id: \.self) { title in
