@@ -285,6 +285,39 @@ final class DownloadManager: NSObject, ObservableObject {
         persistNow()
     }
 
+    // MARK: - 全部开始 / 全部停止
+
+    /// 是否存在可恢复（暂停/失败）的任务
+    var hasResumableTasks: Bool {
+        tasks.contains { $0.status == .paused || isFailed($0.status) }
+    }
+
+    /// 是否存在正在下载或排队中的任务
+    var hasRunningTasks: Bool {
+        tasks.contains { $0.status == .downloading || $0.status == .queued }
+    }
+
+    /// 全部开始：恢复所有暂停/失败任务，其余保持排队
+    func startAll() {
+        let snapshot = tasks
+        var resumed = 0
+        for task in snapshot where task.status == .paused || isFailed(task.status) {
+            resume(task)
+            resumed += 1
+        }
+        DiagnosticsLog.write("[下载] 全部开始 恢复=" + String(resumed) + " 条")
+    }
+
+    /// 全部停止：暂停所有正在下载与排队中的任务
+    func stopAll() {
+        let snapshot = tasks
+        var paused = 0
+        for task in snapshot where task.status == .downloading || task.status == .queued {
+            pause(task)
+            paused += 1
+        }
+        DiagnosticsLog.write("[下载] 全部停止 暂停=" + String(paused) + " 条")
+    }
     func pause(_ info: DownloadTaskInfo) {
         pausedByUserIDs.insert(info.id)
         if SegmentRunner.shared.state(of: info.id) != nil {

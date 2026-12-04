@@ -1716,6 +1716,29 @@ struct QueueOverviewSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if !downloads.tasks.isEmpty {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button {
+                                downloads.startAll()
+                            } label: {
+                                Label("全部开始", systemImage: "play.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!downloads.hasResumableTasks)
+
+                            Button(role: .destructive) {
+                                downloads.stopAll()
+                            } label: {
+                                Label("全部停止", systemImage: "pause.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!downloads.hasRunningTasks)
+                        }
+                    }
+                }
                 if downloads.tasks.isEmpty {
                     Text("当前没有下载任务")
                         .foregroundStyle(.secondary)
