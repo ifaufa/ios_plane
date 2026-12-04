@@ -38,6 +38,7 @@ struct PlayerView: View {
     @AppStorage(FeatureFlags.asrKey) private var asrFeatureEnabled = true
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
     @State private var showCustomSleep = false
+    @State private var showSubtitleStyle = false
     @State private var customSleepText = ""
 
     private static let clockDateFormatter: DateFormatter = {
@@ -185,6 +186,9 @@ struct PlayerView: View {
         }
         .sheet(isPresented: $showLoopPanel) {
             LoopRangeSheet(store: store, duration: duration)
+        }
+        .sheet(isPresented: $showSubtitleStyle) {
+            SubtitleStyleSheet(subtitles: subtitles)
         }
         .sheet(isPresented: $showCustomSleep) {
             CustomSleepSheet { minutes in
@@ -639,24 +643,43 @@ struct PlayerView: View {
         let texts = subtitles.texts(at: subtitleTime)
         let generating = (texts.primary == nil && texts.secondary == nil)
             && SubtitleGenStore.shared.isGenerating(for: store.currentVideo?.id)
+        let primaryPos = subtitles.positionIndex
+        let secondaryPos = subtitles.secondaryStyle.positionIndex
         if texts.primary != nil || texts.secondary != nil || generating {
-            VStack(spacing: 4) {
-                if let primary = texts.primary {
-                    subtitleLine(primary, scale: 1.0)
+            if primaryPos == secondaryPos {
+                VStack(spacing: 4) {
+                    if let primary = texts.primary { subtitleLine(primary, secondary: false) }
+                    if let secondary = texts.secondary { subtitleLine(secondary, secondary: true) }
+                    if generating { subtitleLine("字幕生成中…", secondary: true) }
                 }
-                if let secondary = texts.secondary {
-                    subtitleLine(secondary, scale: 0.82)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: primaryPos == 0 ? .bottom : .center)
+                .padding(.bottom, primaryPos == 0 ? 96 : 0)
+                .allowsHitTesting(false)
+            } else {
+                ZStack {
+                    if let primary = texts.primary {
+                        subtitleLine(primary, secondary: false)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: primaryPos == 0 ? .bottom : .center)
+                            .padding(.bottom, primaryPos == 0 ? 96 : 0)
+                    }
+                    if let secondary = texts.secondary {
+                        subtitleLine(secondary, secondary: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: secondaryPos == 0 ? .bottom : .center)
+                            .padding(.bottom, secondaryPos == 0 ? 96 : 0)
+                    }
+                    if generating {
+                        subtitleLine("字幕生成中…", secondary: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                   alignment: secondaryPos == 0 ? .bottom : .center)
+                            .padding(.bottom, secondaryPos == 0 ? 96 : 0)
+                    }
                 }
-                if generating {
-                    subtitleLine("字幕生成中…", scale: 0.9)
-                }
+                .allowsHitTesting(false)
             }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: subtitles.positionIndex == 0 ? .bottom : .center)
-            .padding(.bottom, subtitles.positionIndex == 0 ? 96 : 0)
-            .allowsHitTesting(false)
-            .animation(.easeOut(duration: 0.12), value: texts.primary)
         }
     }
 
@@ -710,12 +733,18 @@ struct PlayerView: View {
         }
     }
 
-    private func subtitleLine(_ text: String, scale: CGFloat) -> some View {
-        Text(text)
-            .font(.system(size: subtitles.fontSize * scale, weight: .semibold))
+    private func subtitleLine(_ text: String, secondary: Bool) -> some View {
+        let colorIndex = secondary ? subtitles.secondaryStyle.colorIndex : subtitles.colorIndex
+        let fontSizeIndex = secondary ? subtitles.secondaryStyle.fontSizeIndex : subtitles.fontSizeIndex
+        let background = secondary ? subtitles.secondaryStyle.backgroundIndex : subtitles.backgroundIndex
+        return Text(text)
+            .font(.system(size: SubtitleCenter.fontSize(for: fontSizeIndex), weight: .semibold))
             .multilineTextAlignment(.center)
-            .foregroundStyle(subtitles.textColor)
-            .padding(.horizontal, subtitles.backgroundIndex == 2 ? 4 : 10)
+            .foregroundStyle(SubtitleCenter.color(for: colorIndex))
+            .padding(.horizontal, background == 0 ? 10 : 6)
+            .padding(.vertical, background == 0 ? 0 : 2)
+            .background(background == 0 ? Color.clear : (background == 2 ? Color.black.opacity(0.7) : Color.black.opacity(0.35)),
+                        in: RoundedRectangle(cornerRadius: 4))
     }
 
     private var subtitleTypes: [UTType] {
@@ -804,6 +833,8 @@ struct PlayerView: View {
                     }
                 }
             }
+            Button("字幕样式（主/次）…") { showSubtitleStyle = true }
+            Divider()
             translationStatusItem
             Button("翻译当前字幕为中文") {
                 translateCurrentSubtitle()

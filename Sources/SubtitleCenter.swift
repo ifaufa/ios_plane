@@ -17,6 +17,17 @@ final class SubtitleCenter: ObservableObject {
     @Published var backgroundIndex: Int
     /// 0 白 1 黄 2 青 3 绿 4 粉
     @Published var colorIndex: Int
+    /// 主字幕时间偏移（秒，叠加在轨道偏移之上）
+    @Published var primaryOffset: Double = UserDefaults.standard.object(forKey: "sub.primary.offset") as? Double ?? 0
+    /// 次字幕独立样式（颜色/背景/字号/位置/偏移）
+    struct SubtitleStyle {
+        var colorIndex = 1
+        var backgroundIndex = 0
+        var fontSizeIndex = 0
+        var positionIndex = 0
+        var offset: Double = 0
+    }
+    @Published var secondaryStyle = SubtitleCenter.loadSecondaryStyle()
 
     private static let fontKey = "subtitle.font"
     private static let posKey = "subtitle.pos"
@@ -267,6 +278,45 @@ final class SubtitleCenter: ObservableObject {
         defaults.set(colorIndex, forKey: Self.colorKey)
     }
 
+    static func loadSecondaryStyle() -> SubtitleStyle {
+        let d = UserDefaults.standard
+        var style = SubtitleStyle()
+        if let value = d.object(forKey: "sub.secondary.color") as? Int { style.colorIndex = value }
+        if let value = d.object(forKey: "sub.secondary.bg") as? Int { style.backgroundIndex = value }
+        if let value = d.object(forKey: "sub.secondary.font") as? Int { style.fontSizeIndex = value }
+        if let value = d.object(forKey: "sub.secondary.pos") as? Int { style.positionIndex = value }
+        if let value = d.object(forKey: "sub.secondary.offset") as? Double { style.offset = value }
+        return style
+    }
+
+    func persistSecondaryStyle() {
+        let d = UserDefaults.standard
+        d.set(secondaryStyle.colorIndex, forKey: "sub.secondary.color")
+        d.set(secondaryStyle.backgroundIndex, forKey: "sub.secondary.bg")
+        d.set(secondaryStyle.fontSizeIndex, forKey: "sub.secondary.font")
+        d.set(secondaryStyle.positionIndex, forKey: "sub.secondary.pos")
+        d.set(secondaryStyle.offset, forKey: "sub.secondary.offset")
+        d.set(primaryOffset, forKey: "sub.primary.offset")
+    }
+
+    static func color(for index: Int) -> Color {
+        switch index {
+        case 1: return .yellow
+        case 2: return .cyan
+        case 3: return .green
+        case 4: return Color(red: 1.0, green: 0.62, blue: 0.78)
+        default: return .white
+        }
+    }
+
+    static func fontSize(for index: Int) -> CGFloat {
+        switch index {
+        case 0: return 16
+        case 2: return 24
+        default: return 20
+        }
+    }
+
     var textColor: Color {
         switch colorIndex {
         case 1: return .yellow
@@ -289,9 +339,9 @@ final class SubtitleCenter: ObservableObject {
     func texts(at time: Double) -> (primary: String?, secondary: String?) {
         guard let currentVideoID else { return (nil, nil) }
         let first = (primary?.videoID == nil || primary?.videoID == currentVideoID)
-            ? primary?.text(at: time) : nil
+            ? primary?.text(at: time + primaryOffset) : nil
         let second = (secondary?.videoID == nil || secondary?.videoID == currentVideoID)
-            ? secondary?.text(at: time) : nil
+            ? secondary?.text(at: time + secondaryStyle.offset) : nil
         return (first, second)
     }
 }
