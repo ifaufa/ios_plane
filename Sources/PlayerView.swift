@@ -39,6 +39,7 @@ struct PlayerView: View {
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
     @State private var showCustomSleep = false
     @State private var showSubtitleStyle = false
+    @AppStorage("playback.sleepExit") private var sleepExitOnEnd = false
     @State private var customSleepText = ""
 
     private static let clockDateFormatter: DateFormatter = {
@@ -214,6 +215,7 @@ struct PlayerView: View {
         .onChange(of: store.sleepExitRequested) { requested in
             if requested {
                 store.sleepExitRequested = false
+                store.close(notify: false)
                 dismiss()
             }
         }
@@ -356,6 +358,8 @@ struct PlayerView: View {
                 subtitleMenu
                 if sleepFeatureEnabled {
                     Menu {
+                        Text(sleepExitOnEnd ? "到点：退出播放器" : "到点：暂停播放")
+                        Divider()
                         Button("15 分钟") { store.setSleep(minutes: 15) }
                         Button("30 分钟") { store.setSleep(minutes: 30) }
                         Button("60 分钟") { store.setSleep(minutes: 60) }

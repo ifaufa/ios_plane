@@ -1566,8 +1566,8 @@ struct EngineSettingsView: View {
                     Toggle("睡眠定时器", isOn: $featureSleep)
                     if featureSleep {
                         Picker("定时到点行为", selection: $sleepExit) {
-                            Text("暂停播放").tag(false)
-                            Text("退出播放器").tag(true)
+                            Text("暂停播放（停在当前画面）").tag(false)
+                            Text("退出播放器（回视频库，保存进度）").tag(true)
                         }
                     }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)

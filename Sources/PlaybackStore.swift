@@ -633,7 +633,8 @@ final class PlaybackStore: ObservableObject {
         let deadline = Date().addingTimeInterval(Double(max(1, minutes)) * 60)
         sleepDeadline = deadline
         sleepRemaining = minutes * 60
-        DiagnosticsLog.write("[定时] 设定 " + String(minutes) + " 分钟")
+        let exitOnEnd = (UserDefaults.standard.object(forKey: "playback.sleepExit") as? Bool) ?? false
+        DiagnosticsLog.write("[定时] 设定 " + String(minutes) + " 分钟 到点行为=" + (exitOnEnd ? "退出播放器" : "暂停播放"))
         sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickSleep() }
         }
@@ -682,10 +683,16 @@ final class PlaybackStore: ObservableObject {
                 guard let self else { return }
                 self.player.volume = base * Float(steps - step) / Float(steps)
                 if step == steps {
-                    self.player.pause()
-                    self.expectsPlaying = false
                     self.player.volume = base
-                    self.sleepNotice = "已按定时停止"
+                    let exitOnEnd = (UserDefaults.standard.object(forKey: "playback.sleepExit") as? Bool) ?? false
+                    DiagnosticsLog.write("[定时] 到点 → 淡出完成，行为=" + (exitOnEnd ? "退出播放器" : "暂停播放"))
+                    if exitOnEnd {
+                        self.exitBySleep()
+                    } else {
+                        self.player.pause()
+                        self.expectsPlaying = false
+                        self.sleepNotice = "已按定时停止"
+                    }
                 }
             }
         }
@@ -768,6 +775,21 @@ final class PlaybackStore: ObservableObject {
     private var currentDuration: Double {
         let value = player.currentItem?.duration.seconds ?? 0
         return value.isFinite && value > 0 ? value : 0
+    }
+
+    /// 定时到点退出播放器：先收尾再请求关闭
+    private func exitBySleep() {
+        SubtitleSpeaker.shared.stopAll()
+        if countdownNext != nil { cancelCountdown() }
+        cancelSleep()
+        let position = player.currentTime().seconds
+        player.pause()
+        expectsPlaying = false
+        if let video = currentVideo, position.isFinite, position > 0 {
+            PlaybackPrefs.shared.setPosition(position, forTitle: video.title)
+            DiagnosticsLog.write("[定时] 已保存进度 " + Self.timeText(position))
+        }
+        sleepExitRequested = true
     }
 
     /// 瞬时提示（2.5 秒自动消失）
