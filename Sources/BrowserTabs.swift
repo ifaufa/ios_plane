@@ -113,6 +113,20 @@ final class BrowserTabsEngine: ObservableObject {
     func close(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = tabs[index]
+        // 最少保留 1 个页签：最后一个不关，重置为空白页
+        if tabs.count <= 1 {
+            tab.webView?.loadHTMLString("<html><body></body></html>", baseURL: nil)
+            tab.url = nil
+            tab.title = "新页签"
+            tab.scrollY = 0
+            tab.stack = []
+            tab.stackIndex = -1
+            activeID = tab.id
+            persist()
+            logState()
+            DiagnosticsLog.write("[页签] 已是最后一个，重置为空白页")
+            return
+        }
         teardown(tab)
         tabs.remove(at: index)
         if activeID == id {
@@ -280,7 +294,7 @@ struct BrowserTabBar: View {
                 .font(.caption)
                 .lineLimit(1)
                 .frame(minWidth: 56, maxWidth: 130, alignment: .leading)
-            if isActive {
+            if isActive, engine.tabs.count > 1 {
                 Button {
                     engine.close(tab.id)
                 } label: {

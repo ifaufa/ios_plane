@@ -164,7 +164,10 @@ final class BrowserModel: NSObject, ObservableObject {
     @Published var currentURL: String = ""
     @Published var pageTitle: String = ""
 
-    private(set) var webView: WKWebView
+    /// 兜底 WebView（无活跃页签时避免 nil）
+    private let placeholderWebView = WKWebView(frame: .zero)
+    /// 当前活跃页签的 WebView（计算属性：结构上保证与页签同步）
+    var webView: WKWebView { tabs.activeWebView ?? placeholderWebView }
     /// 页签引擎（多页签 + 内存休眠）
     let tabs = BrowserTabsEngine()
     private var pollTimer: Timer?
@@ -229,8 +232,6 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     override init() {
-        // 占位 WebView（随后由页签引擎替换为活跃页签的视图）
-        webView = WKWebView(frame: .zero)
         super.init()
 
         tabs.makeWebView = { [weak self] id in
@@ -240,11 +241,7 @@ final class BrowserModel: NSObject, ObservableObject {
             guard let self else { return }
             DispatchQueue.main.async { self.objectWillChange.send() }
         }.store(in: &cancellables)
-        if let first = tabs.bootstrap() {
-            webView = first
-        } else {
-            webView = makeTabWebView(id: UUID())
-        }
+        _ = tabs.bootstrap()
         loadHistory()
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
@@ -362,6 +359,14 @@ final class BrowserModel: NSObject, ObservableObject {
     var pendingHTTPFallback: URL?
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
+        // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
+        if tabs.activeTab == nil {
+            _ = tabs.newTab(url: url)
+            return
+        }
+        if let active = tabs.activeTab, active.webView == nil {
+            tabs.wake(active)
+        }
         var request = URLRequest(url: url)
         // 按域名匹配对应规则（精确 > 后缀通配 > 全局默认）
         for (key, value) in RequestSettings.headers(for: url) {
