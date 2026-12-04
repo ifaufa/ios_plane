@@ -37,6 +37,13 @@ final class BrowserTabsEngine: ObservableObject {
 
     /// 由 BrowserModel 提供 WebView 工厂
     var makeWebView: ((UUID) -> WKWebView)?
+    /// 活跃页签的 WebView 变化（BrowserModel 用它同步导航目标与状态）
+    var onActiveWebViewChanged: ((WKWebView) -> Void)?
+
+    func notifyActive() {
+        guard let view = activeWebView else { return }
+        onActiveWebViewChanged?(view)
+    }
 
     var maxTabs: Int {
         let raw = UserDefaults.standard.object(forKey: Self.maxTabsKey) as? Int ?? 3
@@ -80,6 +87,7 @@ final class BrowserTabsEngine: ObservableObject {
         }
         evaluateMemory()
         logState()
+        notifyActive()
         return activeWebView
     }
 
@@ -96,6 +104,7 @@ final class BrowserTabsEngine: ObservableObject {
         activeID = tab.id
         wake(tab)
         if let url { tab.webView?.load(URLRequest(url: url)) }
+        notifyActive()
         persist()
         logState()
         return true
@@ -111,6 +120,7 @@ final class BrowserTabsEngine: ObservableObject {
             if let next {
                 activeID = next.id
                 wake(next)
+                notifyActive()
             } else {
                 activeID = nil
             }
@@ -126,6 +136,7 @@ final class BrowserTabsEngine: ObservableObject {
         activeID = id
         wake(tab)
         tab.lastUsedAt = Date()
+        notifyActive()
         evaluateMemory()
         logState()
     }
@@ -259,29 +270,34 @@ struct BrowserTabBar: View {
     @ViewBuilder
     private func chip(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == engine.activeID
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             if tab.isSleeping {
                 Image(systemName: "moon.zzz")
-                    .font(.system(size: 9))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             Text(tab.title.isEmpty ? "新页签" : tab.title)
-                .font(.caption2)
+                .font(.caption)
                 .lineLimit(1)
-                .frame(maxWidth: 120, alignment: .leading)
-            Button {
-                engine.close(tab.id)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
+                .frame(minWidth: 56, maxWidth: 130, alignment: .leading)
+            if isActive {
+                Button {
+                    engine.close(tab.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 24, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(isActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(minHeight: 32)
+        .background(isActive ? Color.accentColor.opacity(0.20) : Color.secondary.opacity(0.12),
                     in: Capsule())
-        .overlay(Capsule().stroke(isActive ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+        .overlay(Capsule().stroke(isActive ? Color.accentColor.opacity(0.55) : .clear, lineWidth: 1))
         .contentShape(Capsule())
         .onTapGesture { engine.activate(tab.id) }
         .contextMenu {
@@ -298,6 +314,11 @@ struct BrowserTabBar: View {
             }
             .disabled(tab.url == nil)
             Divider()
+            Button(role: .destructive) {
+                engine.close(tab.id)
+            } label: {
+                Label("关闭此页签", systemImage: "xmark")
+            }
             Button(role: .destructive) {
                 let others = engine.tabs.filter { $0.id != tab.id }
                 for other in others { engine.close(other.id) }
