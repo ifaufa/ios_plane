@@ -1421,6 +1421,7 @@ private struct CandidateSheet: View {
     @State private var showClearConfirm = false
     /// 类型筛选：0 全部 / 1 视频 / 2 字幕
     @State private var typeFilter = 0
+    @State private var tabFilter = ""
     @State private var sheetKind: SheetKind?
 
     enum SheetKind: Identifiable {
@@ -1435,9 +1436,22 @@ private struct CandidateSheet: View {
         }
     }
 
+    private var tabTitles: [String] {
+        var seen: [String] = []
+        for candidate in model.candidates {
+            if let title = candidate.sourceTabTitle, !title.isEmpty, !seen.contains(title) {
+                seen.append(title)
+            }
+        }
+        return seen
+    }
+
     private var visibleIndices: [Int] {
         model.candidates.indices.filter { index in
             let candidate = model.candidates[index]
+            if !tabFilter.isEmpty, (candidate.sourceTabTitle ?? "") != tabFilter {
+                return false
+            }
             switch typeFilter {
             case 1: return !candidate.isSubtitle
             case 2: return candidate.isSubtitle
@@ -1501,6 +1515,15 @@ private struct CandidateSheet: View {
                         Text("字幕").tag(2)
                     }
                     .pickerStyle(.segmented)
+                    if !tabTitles.isEmpty {
+                        Picker("来源页签", selection: $tabFilter) {
+                            Text("全部页签").tag("")
+                            ForEach(tabTitles, id: \.self) { title in
+                                Text(title).tag(title)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
                 }
 
                 ForEach(visibleIndices, id: \.self) { index in

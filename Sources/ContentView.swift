@@ -1597,6 +1597,24 @@ struct EngineSettingsView: View {
                     Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\\n\\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\\n\\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
                 }
                 Section {
+                    let last = UserDefaults.standard.object(forKey: "browser.mem.last") as? Int ?? 0
+                    let minValue = UserDefaults.standard.object(forKey: "browser.mem.min") as? Int ?? 0
+                    let downgrades = UserDefaults.standard.integer(forKey: "browser.mem.downgrades")
+                    Text("当前可用内存：" + String(last) + " MB")
+                    Text("记录到的最低可用：" + String(minValue) + " MB")
+                    Text("页签降档次数：" + String(downgrades))
+                    Button("重置内存诊断数据") {
+                        let d = UserDefaults.standard
+                        d.removeObject(forKey: "browser.mem.last")
+                        d.removeObject(forKey: "browser.mem.min")
+                        d.set(0, forKey: "browser.mem.downgrades")
+                    }
+                } header: {
+                    Text("内存诊断")
+                } footer: {
+                    Text("活跃页签上限按可用内存自动调整：>1.2G 最多 6 个，700M–1.2G 5 个，500–700M 4 个，300–500M 3 个，150–300M 2 个，<150M 1 个。每次采样都会写入日志。")
+                }
+                Section {
                     Toggle("启用视频编辑功能", isOn: $editEnabled)
                 } header: {
                     Text("编辑")
