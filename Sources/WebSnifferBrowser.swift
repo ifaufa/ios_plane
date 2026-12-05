@@ -174,6 +174,8 @@ final class BrowserModel: NSObject, ObservableObject {
     private var observations: [NSKeyValueObservation] = []
     private var isTornDown = false
     private var cancellables: Set<AnyCancellable> = []
+    private var pendingTabsNotify = false
+    private var memoryTimer: Timer?
 
     // MARK: - 历史记录
 
@@ -244,11 +246,11 @@ final class BrowserModel: NSObject, ObservableObject {
         _ = tabs.bootstrap()
         loadHistory()
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.pollResourceEntries()
         }
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        memoryTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tabs.evaluateMemory() }
         }
     }

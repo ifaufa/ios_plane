@@ -263,6 +263,15 @@ final class SubtitleCenter: ObservableObject {
 
     // MARK: - 样式与偏移
 
+    /// 主字幕样式偏移（正值 = 字幕延后）
+    func adjustPrimaryOffset(_ delta: Double) {
+        primaryOffset = max(-30, min(30, primaryOffset + delta))
+        persistSecondaryStyle()
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 偏移 主=" + String(format: "%+.1f", primaryOffset)
+                             + "s 次=" + String(format: "%+.1f", secondaryStyle.offset) + "s")
+    }
+
     func adjustOffset(_ delta: Double) {
         guard var track = primary else { return }
         track.offset = max(-30, min(30, track.offset + delta))
@@ -339,9 +348,9 @@ final class SubtitleCenter: ObservableObject {
     func texts(at time: Double) -> (primary: String?, secondary: String?) {
         guard let currentVideoID else { return (nil, nil) }
         let first = (primary?.videoID == nil || primary?.videoID == currentVideoID)
-            ? primary?.text(at: time + primaryOffset) : nil
+            ? primary?.text(at: time - primaryOffset) : nil
         let second = (secondary?.videoID == nil || secondary?.videoID == currentVideoID)
-            ? secondary?.text(at: time + secondaryStyle.offset) : nil
+            ? secondary?.text(at: time - secondaryStyle.offset) : nil
         return (first, second)
     }
 }

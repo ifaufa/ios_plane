@@ -318,6 +318,11 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         DiagnosticsLog.write("[下载] 全部停止 暂停=" + String(paused) + " 条")
     }
+    /// 统一进度更新入口：任何进度前进都应清除"卡住"标记
+    func noteProgress(id: String, progress: Double) {
+        update(id) { $0.progress = progress; $0.stalled = false }
+    }
+
     func pause(_ info: DownloadTaskInfo) {
         pausedByUserIDs.insert(info.id)
         if SegmentRunner.shared.state(of: info.id) != nil {
@@ -765,7 +770,7 @@ extension DownloadManager: AVAssetDownloadDelegate {
         Task { @MainActor in
             let id = assetDownloadTask.taskDescription ?? assetDownloadTask.urlAsset.url.absoluteString
 
-            // 关键：暂停/删除时 AVFoundation 也会回调“下载完成”并给出残缺资产，
+            // 关键：暂停/删除时 AVFoundation 也会回调"下载完成"并给出残缺资产，
             // 只有任务仍处于下载中才算真正完成，否则清理残片、不写入视频库。
             let known = self.tasks.first(where: { $0.id == id })
             guard let known, known.status.isActive else {
@@ -848,7 +853,7 @@ extension DownloadManager: AVAssetDownloadDelegate {
                 }
             }
 
-            self.update(id) { $0.progress = progress; $0.stalled = false }
+            self.noteProgress(id: id, progress: progress)
         }
     }
 

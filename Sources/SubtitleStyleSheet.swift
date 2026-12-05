@@ -89,7 +89,7 @@ struct SubtitleStyleSheet: View {
                         subtitles.persistSecondaryStyle()
                     }
                 } footer: {
-                    Text("样式为全局设置；时间偏移会叠加在字幕文件自身的偏移之上。主次同位置时自动上下堆叠（主在上、次在下）。")
+                    Text("正值 = 字幕延后，负值 = 字幕提前（范围 ±30 秒）。样式为全局设置；主次同位置时自动上下堆叠（主在上、次在下）。")
                 }
             }
             .navigationTitle("字幕样式")
@@ -120,6 +120,7 @@ struct SubtitleStyleSheet: View {
             subtitles.primaryOffset = value
         }
         subtitles.persistSecondaryStyle()
+        subtitles.objectWillChange.send()
     }
 
     private var fontSizeBinding: Binding<Int> {
