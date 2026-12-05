@@ -1615,7 +1615,7 @@ struct EngineSettingsView: View {
                         Text("历史最低可用：" + String(memMin) + " MB")
                         Text("页签降档次数：" + String(memDowngrades))
                         if memSampledAt > 0 {
-                            Text("最后采样：" + Self.timeAgo(memSampledAt))
+                            Text("最后采样：" + ContentView.timeAgo(memSampledAt))
                                 .foregroundStyle(.secondary)
                         }
                     }
