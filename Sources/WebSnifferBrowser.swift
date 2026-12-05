@@ -635,6 +635,21 @@ final class BrowserModel: NSObject, ObservableObject {
         }
     }
 
+    /// 按候选 id 批量选中/取消（供"全选当前筛选结果"使用）
+    func select(ids: [String]) {
+        let set = Set(ids)
+        for index in candidates.indices where set.contains(candidates[index].id) {
+            guard candidates[index].isSelectable else { continue }
+            candidates[index].selected = true
+        }
+    }
+
+    func clearSelection(ids: [String]) {
+        let set = Set(ids)
+        for index in candidates.indices where set.contains(candidates[index].id) {
+            candidates[index].selected = false
+        }
+    }
     func clearSelection() {
         for index in candidates.indices { candidates[index].selected = false }
     }
@@ -1480,6 +1495,29 @@ private struct CandidateSheet: View {
         return seen
     }
 
+    /// 当前筛选结果中可加入的候选 id
+    private var visibleSelectableIDs: [String] {
+        visibleIndices.compactMap { index in
+            let candidate = model.candidates[index]
+            return candidate.isSelectable ? candidate.id : nil
+        }
+    }
+
+    private var visibleSelectedCount: Int {
+        visibleSelectableIDs.reduce(0) { partial, id in
+            let selected = model.candidates.first { $0.id == id }?.selected ?? false
+            return partial + (selected ? 1 : 0)
+        }
+    }
+
+    private var currentSelectionTitle: String {
+        let total = visibleSelectableIDs.count
+        if total == 0 { return "全选（当前 0 条）" }
+        return visibleSelectedCount == total
+            ? "取消全选（当前 \(total) 条）"
+            : "全选（当前 \(total) 条）"
+    }
+
     private var visibleIndices: [Int] {
         model.candidates.indices.filter { index in
             let candidate = model.candidates[index]
@@ -1607,6 +1645,13 @@ private struct CandidateSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
+                        Button("全选所有（含未筛选）") {
+                            model.selectAllAvailable()
+                        }
+                        Button("取消所有选择") {
+                            model.clearSelection()
+                        }
+                        Divider()
                         Button("清空全部") {
                             pendingClearSource = nil
                             showClearConfirm = true
@@ -1625,13 +1670,15 @@ private struct CandidateSheet: View {
                 }
                 ToolbarItem(placement: .bottomBar) {
                     HStack {
-                        Button(model.selectedCount == model.availableCount && model.availableCount > 0 ? "取消全选" : "全选可用") {
-                            if model.selectedCount == model.availableCount && model.availableCount > 0 {
-                                model.clearSelection()
+                        Button(currentSelectionTitle) {
+                            if visibleSelectableIDs.isEmpty { return }
+                            if visibleSelectedCount == visibleSelectableIDs.count {
+                                model.clearSelection(ids: visibleSelectableIDs)
                             } else {
-                                model.selectAllAvailable()
+                                model.select(ids: visibleSelectableIDs)
                             }
                         }
+                        .disabled(visibleSelectableIDs.isEmpty)
                         Spacer()
                         Button("添加 \(model.selectedCount) 个") {
                             onAdd(model.submitSelected())

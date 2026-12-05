@@ -871,6 +871,14 @@ struct ContentView: View {
         return value.isFinite ? max(0, min(1, value)) : 0
     }
 
+    static func timeAgo(_ timestamp: Double) -> String {
+        let date = Date(timeIntervalSince1970: timestamp)
+        let seconds = Int(Date().timeIntervalSince(date))
+        if seconds < 60 { return String(max(0, seconds)) + " 秒前" }
+        if seconds < 3600 { return String(seconds / 60) + " 分钟前" }
+        return String(seconds / 3600) + " 小时前"
+    }
+
     private static func relativeTime(_ date: Date?) -> String {
         guard let date else { return "" }
         let formatter = RelativeDateTimeFormatter()
@@ -1426,6 +1434,9 @@ struct EngineSettingsView: View {
     @AppStorage(FeatureFlags.sleepKey) private var featureSleep = true
     @AppStorage(BrowserTabsEngine.maxTabsKey) private var browserMaxTabs = 3
     @AppStorage(BrowserTabsEngine.memoryGuardKey) private var browserMemoryGuard = true
+    @AppStorage("browser.mem.min") private var memMin = 0
+    @AppStorage("browser.mem.downgrades") private var memDowngrades = 0
+    @AppStorage("browser.mem.sampledAt") private var memSampledAt = 0.0
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
@@ -1597,22 +1608,29 @@ struct EngineSettingsView: View {
                     Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\\n\\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\\n\\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
                 }
                 Section {
-                    let last = UserDefaults.standard.object(forKey: "browser.mem.last") as? Int ?? 0
-                    let minValue = UserDefaults.standard.object(forKey: "browser.mem.min") as? Int ?? 0
-                    let downgrades = UserDefaults.standard.integer(forKey: "browser.mem.downgrades")
-                    Text("当前可用内存：" + String(last) + " MB")
-                    Text("记录到的最低可用：" + String(minValue) + " MB")
-                    Text("页签降档次数：" + String(downgrades))
+                    if memMin <= 0 {
+                        Text("尚未采样（打开一次浏览器后开始记录）")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("历史最低可用：" + String(memMin) + " MB")
+                        Text("页签降档次数：" + String(memDowngrades))
+                        if memSampledAt > 0 {
+                            Text("最后采样：" + Self.timeAgo(memSampledAt))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("立即采样") {
+                        NotificationCenter.default.post(name: .browserSampleNow, object: nil)
+                    }
                     Button("重置内存诊断数据") {
-                        let d = UserDefaults.standard
-                        d.removeObject(forKey: "browser.mem.last")
-                        d.removeObject(forKey: "browser.mem.min")
-                        d.set(0, forKey: "browser.mem.downgrades")
+                        memMin = 0
+                        memDowngrades = 0
+                        memSampledAt = 0
                     }
                 } header: {
                     Text("内存诊断")
                 } footer: {
-                    Text("活跃页签上限按可用内存自动调整：>1.2G 最多 6 个，700M–1.2G 5 个，500–700M 4 个，300–500M 3 个，150–300M 2 个，<150M 1 个。每次采样都会写入日志。")
+                    Text("平时每 5 秒自动采样，但只保留“最极端”的一档：历史最低可用内存（最接近被系统回收的时刻）与降档次数。活跃页签上限规则：>1.2G 6 个 / 700M–1.2G 5 个 / 500–700M 4 个 / 300–500M 3 个 / 150–300M 2 个 / <150M 1 个。")
                 }
                 Section {
                     Toggle("启用视频编辑功能", isOn: $editEnabled)

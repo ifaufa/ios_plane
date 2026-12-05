@@ -2,6 +2,10 @@ import Foundation
 import SwiftUI
 import WebKit
 
+extension Notification.Name {
+    static let browserSampleNow = Notification.Name("browser.sampleNow")
+}
+
 /// 单个页签
 final class BrowserTab: ObservableObject, Identifiable {
     let id = UUID()
@@ -84,6 +88,10 @@ final class BrowserTabsEngine: ObservableObject {
                 activeID = first.id
                 wake(first)
             }
+        }
+        NotificationCenter.default.addObserver(forName: .browserSampleNow, object: nil, queue: .main) { [weak self] _ in
+            self?.evaluateMemory()
+            self?.logState()
         }
         evaluateMemory()
         logState()
@@ -189,6 +197,7 @@ final class BrowserTabsEngine: ObservableObject {
 
     /// 按可用内存决定"活页签"上限，超出则按最久未用休眠
     func evaluateMemory() {
+        recordStats()
         guard memoryGuardEnabled else { return }
         let available = Self.availableMemoryMB()
         let liveCap: Int
@@ -392,13 +401,17 @@ extension BrowserTabsEngine {
     }
 
     /// 内存诊断统计
+    /// 只保留"最极端（最低可用）"这一项，不保存波动的当前值
     func recordStats() {
         let available = Self.availableMemoryMB()
+        guard available > 0 else { return }
         let d = UserDefaults.standard
-        let minValue = d.object(forKey: "browser.mem.min") as? Int ?? available
-        if available > 0, available < minValue { d.set(available, forKey: "browser.mem.min") }
-        d.set(available, forKey: "browser.mem.last")
-        d.set(Date(), forKey: "browser.mem.sampledAt")
+        let stored = d.object(forKey: "browser.mem.min") as? Int ?? 0
+        if stored <= 0 || available < stored {
+            d.set(available, forKey: "browser.mem.min")
+            DiagnosticsLog.write("[页签] 采样 新的最低可用=" + String(available) + "MB")
+        }
+        d.set(Date().timeIntervalSince1970, forKey: "browser.mem.sampledAt")
     }
 
     func bumpDowngradeCount() {
