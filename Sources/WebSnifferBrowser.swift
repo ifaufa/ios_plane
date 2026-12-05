@@ -469,7 +469,7 @@ final class BrowserModel: NSObject, ObservableObject {
             tagCandidatesWithActiveTab()
             DiagnosticsLog.write("[候选] 来源页签=" + activeTabTag() + " 新增=" + String(summary.added) + " 条")
         }
-        if changed { sortCandidates() }
+        if changed { scheduleSortCandidates() }
         return summary
     }
 
@@ -545,7 +545,7 @@ final class BrowserModel: NSObject, ObservableObject {
             changed = true
             DiagnosticsLog.write("[字幕] 发现字幕 " + (candidate.subtitleLanguage ?? "-") + " " + id)
         }
-        if changed { sortCandidates() }
+        if changed { scheduleSortCandidates() }
     }
 
     // MARK: - 批量标题（前缀/后缀）
@@ -769,6 +769,19 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     // MARK: 私有
+
+    private var sortScheduled = false
+
+    /// 候选排序合并：短时间内多次入库只排一次，避免频繁排序
+    func scheduleSortCandidates() {
+        guard !sortScheduled else { return }
+        sortScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self else { return }
+            self.sortScheduled = false
+            self.sortCandidates()
+        }
+    }
 
     private func sortCandidates() {
         // 按「首次发现时间」排序（获取顺序，旧 → 新），时间相同再按标题

@@ -302,13 +302,28 @@ struct BrowserTabBar: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(engine.tabs) { tab in
-                        chip(tab)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(engine.tabs.enumerated()), id: \.element.id) { index, tab in
+                            chip(tab, index: index)
+                                .id(tab.id)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .onChange(of: engine.activeID) { id in
+                    guard let id else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(id, anchor: .center)
                     }
                 }
-                .padding(.horizontal, 8)
+                .onChange(of: engine.tabs.count) { _ in
+                    guard let id = engine.activeID else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
             }
             Button {
                 onNew()
@@ -325,7 +340,7 @@ struct BrowserTabBar: View {
     }
 
     @ViewBuilder
-    private func chip(_ tab: BrowserTab) -> some View {
+    private func chip(_ tab: BrowserTab, index: Int) -> some View {
         let isActive = tab.id == engine.activeID
         HStack(spacing: 6) {
             if tab.isSleeping {
@@ -333,10 +348,10 @@ struct BrowserTabBar: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            Text(tab.title.isEmpty ? "新页签" : tab.title)
+            Text((engine.tabs.count > 6 ? String(index + 1) + "·" : "") + (tab.title.isEmpty ? "新页签" : tab.title))
                 .font(.caption)
                 .lineLimit(1)
-                .frame(minWidth: 56, maxWidth: 130, alignment: .leading)
+                .frame(minWidth: 56, maxWidth: engine.tabs.count > 6 ? 88 : 130, alignment: .leading)
             if isActive, engine.tabs.count > 1 {
                 Button {
                     engine.close(tab.id)

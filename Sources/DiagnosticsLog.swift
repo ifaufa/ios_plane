@@ -12,30 +12,67 @@ enum DiagnosticsLog {
             .appendingPathComponent(fileName)
     }
 
+    // MARK: - 异步批写（减少文件打开次数与主线程抖动）
+
+    private static var buffer: [String] = []
+    private static var flushScheduled = false
+    private static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
+        return formatter
+    }()
+
     static func write(_ message: String) {
-        let line = "[\(Self.timestamp())] \(message)\n"
         queue.async {
-            let fm = FileManager.default
-            if let size = try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber,
-               size.intValue > maxBytes {
-                let existing = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-                let tail = String(existing.suffix(maxBytes / 2))
-                try? ("[日志已截断]\n" + tail).write(to: fileURL, atomically: true, encoding: .utf8)
+            buffer.append("[" + formatter.string(from: Date()) + "] " + message + "\n")
+            if buffer.count >= 60 {
+                flushLocked()
+                return
             }
-            if let handle = try? FileHandle(forWritingTo: ensureFile()) {
-                handle.seekToEndOfFile()
-                handle.write(Data(line.utf8))
-                try? handle.close()
+            guard !flushScheduled else { return }
+            flushScheduled = true
+            queue.asyncAfter(deadline: .now() + 0.5) {
+                flushScheduled = false
+                flushLocked()
             }
         }
     }
 
+    /// 立即落盘（在队列内调用）
+    private static func flushLocked() {
+        guard !buffer.isEmpty else { return }
+        let text = buffer.joined()
+        buffer.removeAll(keepingCapacity: true)
+
+        let fm = FileManager.default
+        if let size = try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber,
+           size.intValue > maxBytes {
+            let existing = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+            let tail = String(existing.suffix(maxBytes / 2))
+            try? ("[日志已截断]\n" + tail).write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        if let handle = try? FileHandle(forWritingTo: ensureFile()) {
+            handle.seekToEndOfFile()
+            handle.write(Data(text.utf8))
+            try? handle.close()
+        }
+    }
+
+    /// 把缓冲区写入磁盘（供日志查看页调用）
+    static func flushPending() {
+        queue.sync { flushLocked() }
+    }
+
     static func read() -> String {
-        (try? String(contentsOf: fileURL, encoding: .utf8)) ?? "（暂无日志）"
+        flushPending()
+        return (try? String(contentsOf: fileURL, encoding: .utf8)) ?? "（暂无日志）"
     }
 
     static func clear() {
-        try? FileManager.default.removeItem(at: fileURL)
+        queue.sync {
+            buffer.removeAll()
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     static func hexPrefix(_ data: Data, count: Int = 8) -> String {
