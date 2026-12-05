@@ -1576,7 +1576,7 @@ struct EngineSettingsView: View {
                     Text("开启后，播放时会把当前字幕用系统语音读出来（离线合成）。排队模式不会漏句但可能略微滞后；打断模式始终紧跟画面。朗读期间会临时压低视频音量，读完平滑恢复。若中文无声，请到 设置 → 辅助功能 → 朗读内容 → 声音 下载中文语音。")
                 }
                 Section {
-                    Stepper("浏览器最多页签：" + String(browserMaxTabs), value: $browserMaxTabs, in: 1...6)
+                    Stepper("浏览器最多页签：" + String(browserMaxTabs), value: $browserMaxTabs, in: 1...10)
                     Toggle("页签内存保护（自动休眠不常用页签）", isOn: $browserMemoryGuard)
                     Toggle("睡眠定时器", isOn: $featureSleep)
                     if featureSleep {
@@ -1614,6 +1614,8 @@ struct EngineSettingsView: View {
                     } else {
                         Text("历史最低可用：" + String(memMin) + " MB")
                         Text("页签降档次数：" + String(memDowngrades))
+                        Text("单页签开销（校准后）：" + String(BrowserTabsEngine.perTabCostMB) + " MB")
+                        Text("预留：" + String(BrowserTabsEngine.reserveMB) + " MB")
                         if memSampledAt > 0 {
                             Text("最后采样：" + ContentView.timeAgo(memSampledAt))
                                 .foregroundStyle(.secondary)
@@ -1630,7 +1632,7 @@ struct EngineSettingsView: View {
                 } header: {
                     Text("内存诊断")
                 } footer: {
-                    Text("平时每 5 秒自动采样，但只保留“最极端”的一档：历史最低可用内存（最接近被系统回收的时刻）与降档次数。活跃页签上限规则：>1.2G 6 个 / 700M–1.2G 5 个 / 500–700M 4 个 / 300–500M 3 个 / 150–300M 2 个 / <150M 1 个。")
+                    Text("平时每 5 秒自动采样，只保留“最极端”的一档：历史最低可用与降档次数。活跃页签数由公式推导：(可用内存 − 预留) ÷ 单页签开销，再受总数上限约束；单页签开销会按实测自动校准。")
                 }
                 Section {
                     Toggle("启用视频编辑功能", isOn: $editEnabled)

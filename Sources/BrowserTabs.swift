@@ -51,7 +51,7 @@ final class BrowserTabsEngine: ObservableObject {
 
     var maxTabs: Int {
         let raw = UserDefaults.standard.object(forKey: Self.maxTabsKey) as? Int ?? 3
-        return min(6, max(1, raw))
+        return min(10, max(1, raw))
     }
 
     var memoryGuardEnabled: Bool {
@@ -73,7 +73,7 @@ final class BrowserTabsEngine: ObservableObject {
         if saved.isEmpty {
             _ = newTab(url: nil)
         } else {
-            for (index, text) in saved.enumerated() {
+            for (index, text) in saved.prefix(10).enumerated() {
                 guard let url = URL(string: text) else { continue }
                 let tab = BrowserTab()
                 tab.url = url
@@ -168,8 +168,23 @@ final class BrowserTabsEngine: ObservableObject {
     func wake(_ tab: BrowserTab) {
         guard tab.webView == nil else { return }
         guard let make = makeWebView else { return }
+        let before = Self.availableMemoryMB()
         let view = make(tab.id)
         tab.webView = view
+        if before > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                let after = Self.availableMemoryMB()
+                guard after > 0, after < before else { return }
+                let cost = before - after
+                guard cost > 5 else { return }
+                let old = Self.perTabCostMB
+                let blended = Int(Double(old) * 0.7 + Double(min(200, max(40, cost))) * 0.3)
+                guard blended != old else { return }
+                Self.perTabCostMB = blended
+                DiagnosticsLog.write("[页签] 校准单页签开销 " + String(old) + " → "
+                                     + String(blended) + "MB（本次实测 " + String(cost) + "MB）")
+            }
+        }
         if let url = tab.url {
             var request = URLRequest(url: url)
             for (key, value) in RequestSettings.headers(for: url) {
@@ -200,15 +215,12 @@ final class BrowserTabsEngine: ObservableObject {
         recordStats()
         guard memoryGuardEnabled else { return }
         let available = Self.availableMemoryMB()
-        let liveCap: Int
-        switch available {
-        case 1200...: liveCap = min(maxTabs, 6)
-        case 700..<1200: liveCap = min(maxTabs, 5)
-        case 500..<700: liveCap = min(maxTabs, 4)
-        case 300..<500: liveCap = min(maxTabs, 3)
-        case 150..<300: liveCap = min(maxTabs, 2)
-        default: liveCap = 1
-        }
+        let perTab = Self.perTabCostMB
+        let reserve = Self.reserveMB
+        let usable = max(0, available - reserve)
+        let computed = usable / max(1, perTab)
+        let liveCap = min(maxTabs, max(1, computed))
+
         let live = tabs.filter { $0.webView != nil }
         guard live.count > liveCap else { return }
         let casualties = live
@@ -217,8 +229,30 @@ final class BrowserTabsEngine: ObservableObject {
         for tab in casualties.prefix(live.count - liveCap) {
             sleep(tab)
         }
-        DiagnosticsLog.write("[页签] 内存降档 可用=" + String(available) + "MB 上限=" + String(liveCap))
+        DiagnosticsLog.write("[页签] 内存调度 可用=" + String(available) + "MB"
+                             + " 单页签=" + String(perTab) + "MB"
+                             + " 预留=" + String(reserve) + "MB"
+                             + " → 活跃上限=" + String(liveCap)
+                             + " 当前活跃=" + String(live.count))
     }
+
+    /// 单页签开销（MB），随实测自适应校准
+    static var perTabCostMB: Int {
+        get {
+            let raw = UserDefaults.standard.object(forKey: "browser.mem.perTab") as? Int ?? 96
+            return min(200, max(40, raw))
+        }
+        set {
+            UserDefaults.standard.set(min(200, max(40, newValue)), forKey: "browser.mem.perTab")
+        }
+    }
+
+    /// 系统与其它模块预留（MB）
+    static var reserveMB: Int {
+        let raw = UserDefaults.standard.object(forKey: "browser.mem.reserve") as? Int ?? 120
+        return max(0, raw)
+    }
+
 
     static func availableMemoryMB() -> Int {
         let bytes = os_proc_available_memory()
