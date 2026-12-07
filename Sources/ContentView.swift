@@ -1592,6 +1592,7 @@ struct EngineSettingsView: View {
                     }
                     Toggle("字幕翻译（离线）", isOn: $featureTranslate)
                     if featureASR {
+                        Toggle("语言模型断句（NaturalLanguage）", isOn: $nlpSplitEnabled)
                         Picker("识别引擎", selection: $asrEngine) {
                             Text("通用（稳定）").tag("legacy")
                             Text("新一代（iOS 26+）").tag("modern")

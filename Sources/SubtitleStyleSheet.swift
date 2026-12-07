@@ -22,19 +22,24 @@ struct SubtitleStyleSheet: View {
 
                 Section("时间偏移") {
                     HStack {
-                        Button("−0.5s") { adjustOffset(-0.5) }
+                        Text(editingSecondary ? "次字幕当前" : "主字幕当前")
                         Spacer()
                         Text(String(format: "%+.1fs", currentOffset))
                             .monospacedDigit()
-                        Spacer()
-                        Button("+0.5s") { adjustOffset(0.5) }
+                            .foregroundStyle(.secondary)
                     }
-                    Button("归零") { setOffset(0) }
-                    HStack {
-                        Button("主+次 −0.5s") { adjustBoth(-0.5) }
-                        Spacer()
-                        Button("主+次 +0.5s") { adjustBoth(0.5) }
+                    Button("提前 0.5 秒") {
+                        setOffset(currentOffset - 0.5)
                     }
+                    .buttonStyle(.borderless)
+                    Button("延后 0.5 秒") {
+                        setOffset(currentOffset + 0.5)
+                    }
+                    .buttonStyle(.borderless)
+                    Button("归零") {
+                        setOffset(0)
+                    }
+                    .buttonStyle(.borderless)
                 }
 
                 Section("字号") {

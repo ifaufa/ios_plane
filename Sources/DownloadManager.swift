@@ -151,7 +151,7 @@ final class DownloadManager: NSObject, ObservableObject {
         for job in jobs {
             let progress = Double(job.completed.count) / Double(max(1, job.segmentURLs.count))
             if let index = tasks.firstIndex(where: { $0.id == job.id }) {
-                tasks[index].progress = progress
+                noteProgress(id: tasks[index].id, progress: progress)
                 if tasks[index].status != .paused, !isFailed(tasks[index].status) {
                     tasks[index].status = .queued
                 }
@@ -454,7 +454,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func wireSegmentEngine() {
         SegmentRunner.shared.onProgress = { [weak self] id, progress in
-            self?.update(id) { $0.progress = progress }
+            self?.noteProgress(id: id, progress: progress)
         }
         SegmentRunner.shared.onFailure = { [weak self] id, message in
             guard let self else { return }
