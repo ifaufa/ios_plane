@@ -1250,7 +1250,7 @@ struct DownloadRow: View {
             }
 
             if task.stalled {
-                Label("进度 \(Int(downloads.stallTimeout)) 秒无变化，疑似卡住，可重试", systemImage: "exclamationmark.triangle")
+                Label("进度长时间无变化，疑似卡住，可重试（恢复进度后会自动消失）", systemImage: "exclamationmark.triangle")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
