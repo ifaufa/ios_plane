@@ -263,6 +263,39 @@ final class SubtitleCenter: ObservableObject {
 
     // MARK: - 样式与偏移
 
+    // MARK: - 偏移写接口（整体赋值，确保必定广播）
+
+    private func clampOffset(_ value: Double) -> Double {
+        max(-30, min(30, value))
+    }
+
+    func setPrimaryOffset(_ value: Double) {
+        primaryOffset = clampOffset(value)
+        persistSecondaryStyle()
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 主偏移=" + String(format: "%+.1f", primaryOffset) + "s（面板）")
+    }
+
+    func setSecondaryOffset(_ value: Double) {
+        var style = secondaryStyle
+        style.offset = clampOffset(value)
+        secondaryStyle = style
+        persistSecondaryStyle()
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 次偏移=" + String(format: "%+.1f", style.offset) + "s（面板）")
+    }
+
+    /// 主+次同时平移（菜单用），保持两行相对关系
+    func adjustBothOffsets(_ delta: Double) {
+        primaryOffset = clampOffset(primaryOffset + delta)
+        var style = secondaryStyle
+        style.offset = clampOffset(style.offset + delta)
+        secondaryStyle = style
+        persistSecondaryStyle()
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 偏移 主=" + String(format: "%+.1f", primaryOffset)
+                             + "s 次=" + String(format: "%+.1f", style.offset) + "s（菜单）")
+    }
     /// 主字幕样式偏移（正值 = 字幕延后）
     func adjustPrimaryOffset(_ delta: Double) {
         primaryOffset = max(-30, min(30, primaryOffset + delta))

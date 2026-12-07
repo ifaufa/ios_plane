@@ -1438,6 +1438,7 @@ struct EngineSettingsView: View {
     @AppStorage("browser.mem.downgrades") private var memDowngrades = 0
     @AppStorage("browser.mem.sampledAt") private var memSampledAt = 0.0
     @AppStorage(FeatureFlags.asrKey) private var featureASR = true
+    @AppStorage(SentenceSplitter.enabledKey) private var nlpSplitEnabled = true
     @AppStorage(FeatureFlags.translateKey) private var featureTranslate = true
     @AppStorage("asr.language") private var asrLanguage = "zh-CN"
     @AppStorage("asr.engine") private var asrEngine = "auto"

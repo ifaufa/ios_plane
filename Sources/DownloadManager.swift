@@ -41,7 +41,8 @@ final class DownloadManager: NSObject, ObservableObject {
         return value <= 0 ? 5 : min(5, max(1, value))
     }
     /// 进度停滞多少秒判定为卡住
-    let stallTimeout: CFTimeInterval = 30
+    /// 卡住判定：基础 45 秒，按最近分片耗时自适应放大
+    let stallBaseTimeout: CFTimeInterval = 45
 
     weak var library: VideoLibrary?
     @Published private(set) var tasks: [DownloadTaskInfo] = []
@@ -58,6 +59,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var pendingTitles: [String: String] = [:]
     private var durations: [String: Double] = [:]
     private var progressMarks: [String: CFTimeInterval] = [:]
+    private var progressHistory: [String: [CFTimeInterval]] = [:]
     /// 继续下载时记录的基线进度，用于判断是否从头开始
     private var resumeBaseline: [String: Double] = [:]
     private var stallTimer: Timer?
@@ -320,6 +322,15 @@ final class DownloadManager: NSObject, ObservableObject {
     }
     /// 统一进度更新入口：任何进度前进都应清除"卡住"标记
     func noteProgress(id: String, progress: Double) {
+        let now = CACurrentMediaTime()
+        progressMarks[id] = now
+        var history = progressHistory[id] ?? []
+        history.append(now)
+        if history.count > 6 { history.removeFirst(history.count - 6) }
+        progressHistory[id] = history
+        if tasks.first(where: { $0.id == id })?.stalled == true {
+            DiagnosticsLog.write("[下载] 恢复进度 → 清除卡住标记")
+        }
         update(id) { $0.progress = progress; $0.stalled = false }
     }
 
@@ -668,12 +679,31 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    /// 自适应阈值：基础 45 秒；若最近分片耗时较长，放大为 2×中位间隔
+    private func stallThreshold(for id: String) -> CFTimeInterval {
+        let marks = progressHistory[id] ?? []
+        var gaps: [CFTimeInterval] = []
+        if marks.count >= 3 {
+            for index in 1..<marks.count {
+                let gap = marks[index] - marks[index - 1]
+                if gap > 0.2 { gaps.append(gap) }
+            }
+        }
+        guard !gaps.isEmpty else { return stallBaseTimeout }
+        let median = gaps.sorted()[gaps.count / 2]
+        return max(stallBaseTimeout, median * 2)
+    }
+
     private func checkStalls() {
         let now = CACurrentMediaTime()
-        for task in tasks where task.status.isActive {
+        for task in tasks where task.status == .downloading {
             guard let mark = progressMarks[task.id] else { continue }
-            if now - mark > stallTimeout, !task.stalled {
+            let threshold = stallThreshold(for: task.id)
+            if now - mark > threshold, !task.stalled {
                 update(task.id) { $0.stalled = true }
+                DiagnosticsLog.write("[下载] 疑似卡住 " + task.title
+                                     + "（停滞 " + String(Int(now - mark))
+                                     + "s 阈值 " + String(Int(threshold)) + "s）")
             }
         }
     }

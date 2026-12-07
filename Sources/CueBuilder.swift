@@ -20,6 +20,7 @@ enum CueBuilder {
 
     static func build(from input: [Fragment], totalDuration: Double) -> [Fragment] {
         guard !input.isEmpty else { return [] }
+        // 纯标点片段先并入相邻（在合并前做一次，减少无意义碎片）
         let sorted = input
             .map { Fragment(start: $0.start, end: $0.end, text: sanitize($0.text)) }
             .filter { !$0.text.isEmpty }
@@ -80,9 +81,9 @@ enum CueBuilder {
                 piece.end = min(max(piece.end, piece.start + needed), max(limit, piece.start + 0.3))
             }
 
-            // 超长：按字数切分，按比例分配时长
+            // 超长：优先语言感知断句，再按字数切分并分配时长
             if piece.charCount > maxChars || piece.duration > maxDuration + 0.5 {
-                let parts = split(piece.text)
+                let parts = SentenceSplitter.split(piece.text, maxChars: maxChars)
                 let total = max(0.4, piece.duration)
                 let totalChars = max(1, parts.reduce(0) { $0 + $1.count })
                 var cursor = piece.start
@@ -136,6 +137,7 @@ enum CueBuilder {
 
     /// 按标点/长度切分长句（每段 ≤24 字）
     static func split(_ text: String) -> [String] {
+        return SentenceSplitter.basicSplit(text, maxChars: maxChars)
         var parts: [String] = []
         var buffer = ""
         for character in text {

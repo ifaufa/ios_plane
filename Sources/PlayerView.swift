@@ -780,8 +780,16 @@ struct PlayerView: View {
 
             Divider()
             // 字号 / 颜色 / 背景 / 位置 统一在「字幕样式（主/次）」面板里设置
-            Button("字幕偏移 −0.5 秒（提前）") { subtitles.adjustPrimaryOffset(-0.5) }
-            Button("字幕偏移 +0.5 秒（延后）") { subtitles.adjustPrimaryOffset(0.5) }
+            Button("字幕偏移 −0.5 秒（主+次 提前）") {
+                subtitles.adjustBothOffsets(-0.5)
+                store.notifyTransient("字幕偏移 主 " + String(format: "%+.1f", subtitles.primaryOffset)
+                                      + "s / 次 " + String(format: "%+.1f", subtitles.secondaryStyle.offset) + "s")
+            }
+            Button("字幕偏移 +0.5 秒（主+次 延后）") {
+                subtitles.adjustBothOffsets(0.5)
+                store.notifyTransient("字幕偏移 主 " + String(format: "%+.1f", subtitles.primaryOffset)
+                                      + "s / 次 " + String(format: "%+.1f", subtitles.secondaryStyle.offset) + "s")
+            }
             Divider()
             Button {
                 ttsEnabled.toggle()

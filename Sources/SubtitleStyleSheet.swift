@@ -30,6 +30,11 @@ struct SubtitleStyleSheet: View {
                         Button("+0.5s") { adjustOffset(0.5) }
                     }
                     Button("归零") { setOffset(0) }
+                    HStack {
+                        Button("主+次 −0.5s") { adjustBoth(-0.5) }
+                        Spacer()
+                        Button("主+次 +0.5s") { adjustBoth(0.5) }
+                    }
                 }
 
                 Section("字号") {
@@ -115,12 +120,14 @@ struct SubtitleStyleSheet: View {
 
     private func setOffset(_ value: Double) {
         if editingSecondary {
-            subtitles.secondaryStyle.offset = value
+            subtitles.setSecondaryOffset(value)
         } else {
-            subtitles.primaryOffset = value
+            subtitles.setPrimaryOffset(value)
         }
-        subtitles.persistSecondaryStyle()
-        subtitles.objectWillChange.send()
+    }
+
+    private func adjustBoth(_ delta: Double) {
+        subtitles.adjustBothOffsets(delta)
     }
 
     private var fontSizeBinding: Binding<Int> {
