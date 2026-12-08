@@ -42,6 +42,9 @@ struct PlayerView: View {
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
     @State private var showCustomSleep = false
     @State private var showSubtitleStyle = false
+    @State private var showCueEditor = false
+    @State private var cueEditIndex = 0
+    @State private var cueEditSecondary = false
     @AppStorage("playback.sleepExit") private var sleepExitOnEnd = false
     @State private var customSleepText = ""
 
@@ -78,6 +81,28 @@ struct PlayerView: View {
             }
 
             subtitleOverlay
+
+            if let editable = cueEditTarget {
+                VStack {
+                    Spacer()
+                    Button {
+                        cueEditIndex = editable.index
+                        cueEditSecondary = editable.isSecondary
+                        if store.isPlaying { store.player.pause() }
+                        showCueEditor = true
+                    } label: {
+                        Label("编辑这句", systemImage: "square.and.pencil")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.6), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, subtitles.positionIndex == 0 ? 142 : 120)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
             // 常驻时钟：仅在控制条隐藏时显示（控制条展开时顶部已有完整日期时间）
             if clockMode > 0, !gestures.chromeVisible {
@@ -190,6 +215,15 @@ struct PlayerView: View {
         }
         .sheet(isPresented: $showLoopPanel) {
             LoopRangeSheet(store: store, duration: duration)
+        }
+        .sheet(isPresented: $showCueEditor) {
+            SubtitleEditSheet(center: subtitles,
+                              index: cueEditIndex,
+                              isSecondary: cueEditSecondary) { saved in
+                if saved, !store.isPlaying {
+                    store.player.play()
+                }
+            }
         }
         .sheet(isPresented: $showSubtitleStyle) {
             SubtitleStyleSheet(subtitles: subtitles)
@@ -730,6 +764,12 @@ struct PlayerView: View {
     private var playerDuration: Double {
         let value = store.player.currentItem?.duration.seconds ?? 0
         return value.isFinite && value > 0 ? value : 0
+    }
+
+    /// 暂停时可编辑的目标句（暂停 + 当前句存在/刚消失 3 秒内）
+    private var cueEditTarget: SubtitleCenter.EditableCue? {
+        guard !store.isPlaying else { return nil }
+        return subtitles.editableCue(at: subtitleTime)
     }
 
     private func readableSubtitleText() -> String? {

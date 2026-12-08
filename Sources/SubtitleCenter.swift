@@ -178,6 +178,96 @@ final class SubtitleCenter: ObservableObject {
         if primary == nil, let first = tracks.first { primary = first }
     }
 
+    // MARK: - 当前句编辑（P1）
+
+    struct EditableCue {
+        let index: Int
+        let cue: SubtitleCue
+        let isSecondary: Bool
+        let trackTitle: String
+    }
+
+    /// 取当前可编辑的那一句（优先主字幕；为主字幕为空时看次字幕）。
+    /// grace: 字幕刚消失后仍允许编辑上一句（秒）
+    func editableCue(at time: Double, grace: Double = 3) -> EditableCue? {
+        guard let currentVideoID else { return nil }
+        if let track = primary, track.videoID == nil || track.videoID == currentVideoID {
+            if let hit = locate(track: track, time: time, grace: grace) {
+                return EditableCue(index: hit, cue: track.cues[hit], isSecondary: false, trackTitle: track.title)
+            }
+        }
+        if let track = secondary, track.videoID == nil || track.videoID == currentVideoID {
+            if let hit = locate(track: track, time: time, grace: grace) {
+                return EditableCue(index: hit, cue: track.cues[hit], isSecondary: true, trackTitle: track.title)
+            }
+        }
+        return nil
+    }
+
+    private func locate(track: SubtitleTrack, time: Double, grace: Double) -> Int? {
+        let t = time - track.offset
+        guard !track.cues.isEmpty else { return nil }
+        var low = 0, high = track.cues.count - 1
+        while low <= high {
+            let mid = (low + high) / 2
+            let cue = track.cues[mid]
+            if t < cue.start {
+                high = mid - 1
+            } else if t > cue.end {
+                if t - cue.end <= grace, mid == track.cues.count - 1 || t < track.cues[mid + 1].start {
+                    return mid
+                }
+                low = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return nil
+    }
+
+    /// 更新某一句文本：内存即时生效 + 回写文件 + 打手工编辑标记
+    @discardableResult
+    func updateCue(text: String, index: Int, isSecondary: Bool, grace: Double = 3) -> Bool {
+        var track: SubtitleTrack?
+        if isSecondary { track = secondary } else { track = primary }
+        guard var editing = track, editing.cues.indices.contains(index) else { return false }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != editing.cues[index].text else { return false }
+
+        editing.cues[index].text = clean
+        if isSecondary { secondary = editing } else { primary = editing }
+
+        if let url = fileURL(for: editing) {
+            do {
+                let outcome = try SubtitleWriter.write(cues: editing.cues, to: url)
+                markEdited(url: url)
+                DiagnosticsLog.write("[字幕] 编辑第 " + String(index + 1) + " 句 → " + url.lastPathComponent
+                                     + (outcome.convertedToUTF8 ? "（已转为 UTF-8）" : ""))
+            } catch {
+                DiagnosticsLog.write("[字幕] 回写失败：" + error.localizedDescription)
+                return false
+            }
+        }
+        objectWillChange.send()
+        return true
+    }
+
+    func fileURL(for track: SubtitleTrack) -> URL? {
+        let url = VideoLibrary.assetsDir.appendingPathComponent(track.fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// 手工编辑标记：防止 ASR / 自动翻译覆盖
+    private func markEdited(url: URL) {
+        let marker = url.deletingPathExtension().appendingPathExtension("edited.lock")
+        try? "1".write(to: marker, atomically: true, encoding: .utf8)
+    }
+
+    static func isEdited(url: URL) -> Bool {
+        let marker = url.deletingPathExtension().appendingPathExtension("edited.lock")
+        return FileManager.default.fileExists(atPath: marker.path)
+    }
+
     func clear() {
         tracks = []
         primary = nil

@@ -508,6 +508,10 @@ final class SubtitleGenStore: ObservableObject {
 
     private func flush(force: Bool) {
         guard let url = outputURL, !cues.isEmpty else { return }
+        if SubtitleCenter.isEdited(url: url) {
+            DiagnosticsLog.write("[ASR] 该字幕已手工编辑，停止自动写入")
+            return
+        }
         guard force || cues.count - lastFlushCount >= 5 else { return }
         var text = "WEBVTT\n\n"
         for cue in cues {
