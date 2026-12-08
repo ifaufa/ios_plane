@@ -21,6 +21,7 @@ struct ContentView: View {
     @AppStorage("library.recentEnabled") private var recentEnabled = true
     /// 「最近在看」显示条数
     @AppStorage("library.recentCount") private var recentCount = 5
+    @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
     @State private var pendingLargeConvert: VideoItem?
 
 
