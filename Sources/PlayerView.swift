@@ -211,6 +211,11 @@ struct PlayerView: View {
         }
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
+        .task {
+            if ttsMasterEnabled, UserDefaults.standard.object(forKey: "tts.session") == nil {
+                ttsSession = true
+            }
+        }
         .onChange(of: subtitleTime) { _ in
             guard ttsMasterEnabled, ttsSession else { return }
             SubtitleSpeaker.shared.handle(text: readableSubtitleText())
@@ -798,6 +803,7 @@ struct PlayerView: View {
                 Button {
                     ttsSession.toggle()
                     if !ttsSession { SubtitleSpeaker.shared.stopAll() }
+                    DiagnosticsLog.write("[朗读] 临时开关=" + (ttsSession ? "开" : "关"))
                 } label: {
                     Text(ttsSession ? "朗读字幕：开 ✓" : "朗读字幕：关")
                 }

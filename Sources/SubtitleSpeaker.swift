@@ -30,7 +30,7 @@ final class SubtitleSpeaker: NSObject, ObservableObject {
     }
 
     static var isEnabled: Bool {
-        (UserDefaults.standard.object(forKey: enabledKey) as? Bool) ?? false
+        (UserDefaults.standard.object(forKey: FeatureFlags.ttsKey) as? Bool) ?? false
     }
 
     static var duckEnabled: Bool {
@@ -54,7 +54,7 @@ final class SubtitleSpeaker: NSObject, ObservableObject {
 
     /// 每 0.2 秒由播放器调用；内部做去重与状态判断
     func handle(text: String?) {
-        guard Self.isEnabled else { return }
+        // 开关判断统一交给播放器（总开关 && 临时开关），这里不再自查，避免两套键不一致
         let cleaned = Self.clean(text ?? "")
         guard !cleaned.isEmpty else { return }
         guard cleaned != lastSpokenText else { return }
@@ -78,6 +78,7 @@ final class SubtitleSpeaker: NSObject, ObservableObject {
     // MARK: - 内部
 
     private func speak(_ text: String) {
+        activateSession()
         if !Self.isQueueMode {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -88,8 +89,24 @@ final class SubtitleSpeaker: NSObject, ObservableObject {
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = Self.rate
         utterance.volume = 0.95
-        utterance.voice = Self.voice(for: text)
+        let voice = Self.voice(for: text)
+        utterance.voice = voice
         synthesizer.speak(utterance)
+        DiagnosticsLog.write("[朗读] 开始 voice=" + (voice?.identifier ?? "默认")
+                             + " rate=" + String(format: "%.2f", Self.rate)
+                             + "「" + String(text.prefix(24)) + "」")
+    }
+
+    /// 让 TTS 与视频共存（不抢占、不被静音）
+    private func activateSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio,
+                                    options: [.duckOthers, .mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            DiagnosticsLog.write("[朗读] 音频会话设置失败：" + error.localizedDescription)
+        }
     }
 
     private static var rate: Float {

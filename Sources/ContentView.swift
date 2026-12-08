@@ -1538,6 +1538,10 @@ struct EngineSettingsView: View {
                 }
                 Section {
                     Toggle("朗读字幕（TTS）", isOn: $ttsEnabled)
+                        .onChange(of: ttsEnabled) { enabled in
+                            UserDefaults.standard.set(enabled, forKey: "tts.session")
+                            if !enabled { SubtitleSpeaker.shared.stopAll() }
+                        }
                     if ttsEnabled {
                         Picker("朗读内容", selection: $ttsTrack) {
                             Text("主字幕").tag(0)
