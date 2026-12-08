@@ -10,6 +10,9 @@ enum MediaConverter {
 
     static func convertToMP4(item: VideoItem,
                              onProgress: ((Double) -> Void)? = nil) async throws -> (fileName: String, duration: Double, fileSize: Int64, segmentDirName: String?) {
+        guard (UserDefaults.standard.object(forKey: FeatureFlags.convertKey) as? Bool) ?? true else {
+            throw ConversionError(message: "已在设置中关闭「允许分片转 MP4」，如需转换请先在 设置 → 下载引擎 中打开")
+        }
         guard item.fileName.lowercased().hasSuffix(".m3u8") else {
             throw ConversionError(message: "该视频已经是单体文件，无需转换")
         }

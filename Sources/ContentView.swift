@@ -596,12 +596,14 @@ struct ContentView: View {
         }
         .swipeActions(edge: .leading) {
             if item.fileName.lowercased().hasSuffix(".m3u8") {
-                Button {
-                    convert(item)
-                } label: {
-                    Label("转 MP4", systemImage: "arrow.triangle.2.circlepath")
+                if allowConvertMP4 {
+                    Button {
+                        convert(item)
+                    } label: {
+                        Label("转 MP4", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .tint(.blue)
                 }
-                .tint(.blue)
                 Button {
                     exportTS(item)
                 } label: {
@@ -1444,7 +1446,8 @@ struct EngineSettingsView: View {
     @AppStorage("asr.engine") private var asrEngine = "auto"
     @AppStorage("asr.allowOnline") private var asrAllowOnline = true
     @AppStorage("playback.sleepExit") private var sleepExit = false
-    @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
+    @AppStorage(FeatureFlags.ttsKey) private var ttsEnabled = false
+    @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
     @AppStorage(SubtitleSpeaker.duckKey) private var ttsDuck = true
@@ -1664,12 +1667,19 @@ struct EngineSettingsView: View {
                         Text("提示音为低音量；通知在 App 后台时显示，前台仅 Toast 与提示音。")
                     }
                     Section {
-                        Toggle("使用自研封装（推荐）", isOn: $useDirectMuxer)
-                        Toggle("输出 faststart（moov 前置）", isOn: $fastStart)
-                        Toggle("转换成功后保留原分片（可再次转换）", isOn: $keepSegments)
-                        Toggle("转换时写入同步样本表(stss)", isOn: $writeStss)
+                        Toggle("允许分片转 MP4", isOn: $allowConvertMP4)
+                        if allowConvertMP4 {
+                            Toggle("使用自研封装（推荐）", isOn: $useDirectMuxer)
+                            Toggle("输出 faststart（moov 前置）", isOn: $fastStart)
+                            Toggle("转换成功后保留原分片（可再次转换）", isOn: $keepSegments)
+                            Toggle("转换时写入同步样本表(stss)", isOn: $writeStss)
+                        }
                     } footer: {
-                        Text("自研封装不经过系统 AVAssetWriter，可规避部分源写入被拒的问题；若遇到异常可关闭，改用系统封装。stss 开关影响续播/拖动/缩略图定位。")
+                        if allowConvertMP4 {
+                            Text("自研封装不经过系统 AVAssetWriter，可规避部分源写入被拒的问题；若遇到异常可关闭，改用系统封装。stss 开关影响续播/拖动/缩略图定位。")
+                        } else {
+                            Text("已关闭分片转 MP4：分片视频只能在线/本地播放，不能转为 MP4（下方转换相关选项已隐藏）。播放、剪辑、字幕生成均不受影响。")
+                        }
                     }
                     Section {
                         Picker("同时下载任务数", selection: $maxTasks) {

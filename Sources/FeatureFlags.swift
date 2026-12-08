@@ -5,10 +5,14 @@ enum FeatureFlags {
     static let sleepKey = "feature.sleepTimer"
     static let asrKey = "feature.autoSubtitle"
     static let translateKey = "feature.subtitleTranslate"
+    static let ttsKey = "feature.subtitleTTS"
+    static let convertKey = "feature.convertToMP4"
 
     static var sleepEnabled: Bool { bool(sleepKey, default: true) }
     static var asrEnabled: Bool { bool(asrKey, default: true) }
     static var translateEnabled: Bool { bool(translateKey, default: true) }
+    static var ttsEnabled: Bool { bool(ttsKey, default: false) }
+    static var convertEnabled: Bool { bool(convertKey, default: true) }
 
     private static func bool(_ key: String, default fallback: Bool) -> Bool {
         (UserDefaults.standard.object(forKey: key) as? Bool) ?? fallback

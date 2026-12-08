@@ -33,7 +33,10 @@ struct PlayerView: View {
     @AppStorage(SegmentEditStore.enabledKey) private var editEnabled = true
     /// 全屏常驻时钟：0 关闭，1 仅时间，2 时间+日期
     @AppStorage("playback.clockMode") private var clockMode = 0
-    @AppStorage(SubtitleSpeaker.enabledKey) private var ttsEnabled = false
+    @AppStorage(FeatureFlags.ttsKey) private var ttsMasterEnabled = false
+    @AppStorage("tts.session") private var ttsSession = false
+    @AppStorage(FeatureFlags.translateKey) private var translateFeatureEnabled = true
+    @AppStorage(FeatureFlags.convertKey) private var convertFeatureEnabled = true
     @AppStorage(FeatureFlags.sleepKey) private var sleepFeatureEnabled = true
     @AppStorage(FeatureFlags.asrKey) private var asrFeatureEnabled = true
     @ObservedObject private var subtitleGen = SubtitleGenStore.shared
@@ -209,7 +212,7 @@ struct PlayerView: View {
         .onDisappear { SubtitleCenter.shared.clear() }
         .subtitleTranslationHost()
         .onChange(of: subtitleTime) { _ in
-            guard ttsEnabled else { return }
+            guard ttsMasterEnabled, ttsSession else { return }
             SubtitleSpeaker.shared.handle(text: readableSubtitleText())
         }
         .onChange(of: store.sleepExitRequested) { requested in
@@ -790,12 +793,14 @@ struct PlayerView: View {
                 store.notifyTransient("字幕偏移 主 " + String(format: "%+.1f", subtitles.primaryOffset)
                                       + "s / 次 " + String(format: "%+.1f", subtitles.secondaryStyle.offset) + "s")
             }
-            Divider()
-            Button {
-                ttsEnabled.toggle()
-                if !ttsEnabled { SubtitleSpeaker.shared.stopAll() }
-            } label: {
-                Text(ttsEnabled ? "朗读字幕：开 ✓" : "朗读字幕：关")
+            if ttsMasterEnabled {
+                Divider()
+                Button {
+                    ttsSession.toggle()
+                    if !ttsSession { SubtitleSpeaker.shared.stopAll() }
+                } label: {
+                    Text(ttsSession ? "朗读字幕：开 ✓" : "朗读字幕：关")
+                }
             }
             Divider()
             if asrFeatureEnabled {
@@ -823,11 +828,13 @@ struct PlayerView: View {
             }
             Button("字幕样式（主/次）…") { showSubtitleStyle = true }
             Divider()
-            translationStatusItem
-            Button("翻译当前字幕为中文") {
+            if translateFeatureEnabled {
+                translationStatusItem
+                Button("翻译当前字幕为中文") {
                 translateCurrentSubtitle()
             }
-            .disabled(subtitles.primaryCues.isEmpty || !TranslationSupport.isAvailable)
+                .disabled(subtitles.primaryCues.isEmpty || !TranslationSupport.isAvailable)
+            }
             Button("加载字幕文件…") { showSubtitleImporter = true }
         } label: {
             Image(systemName: subtitles.isActive ? "captions.bubble.fill" : "captions.bubble")
