@@ -252,6 +252,106 @@ final class SubtitleCenter: ObservableObject {
         return true
     }
 
+    /// 调整某句起止时间（秒）
+    @discardableResult
+    func updateCueTiming(index: Int, start: Double, end: Double, isSecondary: Bool) -> Bool {
+        guard var editing = (isSecondary ? secondary : primary),
+              editing.cues.indices.contains(index) else { return false }
+        let lower = max(0, min(start, end - 0.2))
+        let upper = max(lower + 0.2, end)
+        editing.cues[index].start = lower
+        editing.cues[index].end = upper
+        if index + 1 < editing.cues.count, editing.cues[index + 1].start < upper {
+            editing.cues[index].end = editing.cues[index + 1].start
+        }
+        if isSecondary { secondary = editing } else { primary = editing }
+        persist(editing)
+        objectWillChange.send()
+        return true
+    }
+
+    /// 与下一句合并
+    @discardableResult
+    func mergeWithNext(index: Int, isSecondary: Bool) -> Bool {
+        guard var editing = (isSecondary ? secondary : primary),
+              editing.cues.indices.contains(index),
+              index + 1 < editing.cues.count else { return false }
+        let next = editing.cues[index + 1]
+        let head = editing.cues[index].text
+        let separator = (head.hasSuffix("，") || head.hasSuffix("。") || head.hasSuffix("！")) ? "" : "，"
+        editing.cues[index].text = head + separator + next.text
+        editing.cues[index].end = next.end
+        editing.cues.remove(at: index + 1)
+        if isSecondary { secondary = editing } else { primary = editing }
+        persist(editing)
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 合并第 " + String(index + 1) + " 与下一句")
+        return true
+    }
+
+    /// 按中点拆分
+    @discardableResult
+    func splitCue(index: Int, isSecondary: Bool) -> Bool {
+        guard var editing = (isSecondary ? secondary : primary),
+              editing.cues.indices.contains(index) else { return false }
+        let cue = editing.cues[index]
+        guard cue.end - cue.start > 0.6 else { return false }
+        let chars = Array(cue.text)
+        guard chars.count >= 4 else { return false }
+        let mid = cue.start + (cue.end - cue.start) / 2
+        let cut = chars.count / 2
+        editing.cues[index].end = mid
+        editing.cues[index].text = String(chars[..<cut])
+        editing.cues.insert(SubtitleCue(start: mid, end: cue.end, text: String(chars[cut...])),
+                            at: index + 1)
+        if isSecondary { secondary = editing } else { primary = editing }
+        persist(editing)
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 拆分第 " + String(index + 1) + " 句")
+        return true
+    }
+
+    /// 删除某句
+    @discardableResult
+    func deleteCue(index: Int, isSecondary: Bool) -> Bool {
+        guard var editing = (isSecondary ? secondary : primary),
+              editing.cues.indices.contains(index),
+              editing.cues.count > 1 else { return false }
+        editing.cues.remove(at: index)
+        if isSecondary { secondary = editing } else { primary = editing }
+        persist(editing)
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 删除第 " + String(index + 1) + " 句")
+        return true
+    }
+
+    /// 在某句之后插入一条新字幕
+    @discardableResult
+    func insertCueAfter(index: Int, text: String = "新字幕", isSecondary: Bool) -> Bool {
+        guard var editing = (isSecondary ? secondary : primary),
+              editing.cues.indices.contains(index) else { return false }
+        let base = editing.cues[index].end
+        let nextStart = index + 1 < editing.cues.count ? editing.cues[index + 1].start : base + 1.5
+        let end = max(base + 0.4, min(base + 1.5, nextStart))
+        editing.cues.insert(SubtitleCue(start: base, end: end, text: text), at: index + 1)
+        if isSecondary { secondary = editing } else { primary = editing }
+        persist(editing)
+        objectWillChange.send()
+        DiagnosticsLog.write("[字幕] 在第 " + String(index + 1) + " 句后新增一句")
+        return true
+    }
+
+    /// 回写 + 打锁（供结构编辑复用）
+    private func persist(_ track: SubtitleTrack) {
+        guard let url = fileURL(for: track) else { return }
+        do {
+            _ = try SubtitleWriter.write(cues: track.cues, to: url)
+            markEdited(url: url)
+        } catch {
+            DiagnosticsLog.write("[字幕] 回写失败：" + error.localizedDescription)
+        }
+    }
+
     func fileURL(for track: SubtitleTrack) -> URL? {
         let url = VideoLibrary.assetsDir.appendingPathComponent(track.fileName)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
