@@ -26,13 +26,14 @@ enum SubtitleWriter {
 
     // MARK: - VTT / SRT
 
-    private static func stamp(_ seconds: Double, separator: Character = ".") -> String {
+    private static func stamp(_ seconds: Double, separator: String = ".") -> String {
         let total = max(0, seconds)
         let hours = Int(total) / 3600
         let minutes = (Int(total) % 3600) / 60
         let secs = Int(total) % 60
         let millis = Int((total - Double(Int(total))) * 1000)
-        return String(format: "%02d:%02d:%02d%c%03d", hours, minutes, secs, separator, millis)
+        let base = String(format: "%02d:%02d:%02d", hours, minutes, secs)
+        return base + separator + String(format: "%03d", millis)
     }
 
     private static func buildVTT(cues: [SubtitleCue]) -> String {
