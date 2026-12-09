@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// 编辑"当前这一句"字幕：文本、时间轴、合并/拆分/删除/新增
+/// 编辑"当前这一句"字幕：主/次切换、文本、时间轴、合并/拆分/删除/新增
 struct SubtitleEditSheet: View {
     @ObservedObject var center: SubtitleCenter
-    let isSecondary: Bool
+    let playheadTime: Double
     let onFinish: (Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var isSecondary: Bool
     @State private var index: Int
     @State private var text: String
     @State private var start: Double
@@ -14,10 +15,15 @@ struct SubtitleEditSheet: View {
     @State private var dirty = false
     @FocusState private var focused: Bool
 
-    init(center: SubtitleCenter, index: Int, isSecondary: Bool, onFinish: @escaping (Bool) -> Void) {
+    init(center: SubtitleCenter,
+         index: Int,
+         isSecondary: Bool,
+         playheadTime: Double,
+         onFinish: @escaping (Bool) -> Void) {
         self.center = center
-        self.isSecondary = isSecondary
+        self.playheadTime = playheadTime
         self.onFinish = onFinish
+        _isSecondary = State(initialValue: isSecondary)
         _index = State(initialValue: index)
         let track = isSecondary ? center.secondary : center.primary
         let cue = (track?.cues.indices.contains(index) == true) ? track!.cues[index] : nil
@@ -28,6 +34,8 @@ struct SubtitleEditSheet: View {
 
     private var track: SubtitleTrack? { isSecondary ? center.secondary : center.primary }
     private var total: Int { track?.cues.count ?? 0 }
+    private var canSwitchToPrimary: Bool { center.primary != nil }
+    private var canSwitchToSecondary: Bool { center.secondary != nil }
     private var currentCue: SubtitleCue? {
         guard let track, track.cues.indices.contains(index) else { return nil }
         return track.cues[index]
@@ -36,6 +44,17 @@ struct SubtitleEditSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("作用对象", selection: $isSecondary) {
+                        Text("主字幕").tag(false)
+                        Text("次字幕").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: isSecondary) { value in
+                        switchRole(to: value)
+                    }
+                }
+
                 Section {
                     Text("第 \(index + 1)/\(total) 句")
                         .font(.caption)
@@ -49,8 +68,8 @@ struct SubtitleEditSheet: View {
                 }
 
                 Section {
-                    timeRow(title: "起点", value: start) { start = clamp(start + $0) }
-                    timeRow(title: "终点", value: end) { end = clamp(end + $0) }
+                    timeRow(title: "起点", value: start) { start = max(0, start + $0) }
+                    timeRow(title: "终点", value: end) { end = max(0, end + $0) }
                     HStack {
                         Text("时长")
                         Spacer()
@@ -61,7 +80,7 @@ struct SubtitleEditSheet: View {
                 } header: {
                     Text("时间轴")
                 } footer: {
-                    Text("调整后保存会同时写入文件；终点不会超过下一句的起点。")
+                    Text("保存时一并写入文件；终点不会超过下一句起点。")
                 }
 
                 Section {
@@ -78,9 +97,11 @@ struct SubtitleEditSheet: View {
                 Section {
                     HStack {
                         Button("← 上一句") { move(-1) }
+                            .buttonStyle(.bordered)
                             .disabled(index <= 0)
                         Spacer()
                         Button("下一句 →") { move(1) }
+                            .buttonStyle(.bordered)
                             .disabled(index >= total - 1)
                     }
                 }
@@ -103,12 +124,13 @@ struct SubtitleEditSheet: View {
                     Button("取消") { onFinish(false); dismiss() }
                 }
             }
-            .onAppear { focused = true }
+            .onAppear {
+                if currentCue == nil { relocate() }
+                focused = true
+            }
         }
         .presentationDetents([.medium, .large])
     }
-
-    // MARK: - 行
 
     private func timeRow(title: String, value: Double, adjust: @escaping (Double) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -130,12 +152,35 @@ struct SubtitleEditSheet: View {
         }
     }
 
-    // MARK: - 操作
+    // MARK: - 行为
 
-    private func clamp(_ value: Double) -> Double { max(0, value) }
+    private func switchRole(to secondary: Bool) {
+        if dirty { save() }
+        isSecondary = secondary
+        relocate()
+        focused = true
+    }
+
+    /// 按当前播放位置在目标轨上重新定位
+    private func relocate() {
+        if let hit = center.cueIndex(at: playheadTime, isSecondary: isSecondary) {
+            index = hit
+        } else {
+            index = min(max(0, index), max(0, total - 1))
+        }
+        reload()
+        DiagnosticsLog.write("[字幕] 编辑目标 时间=" + String(format: "%.1f", playheadTime)
+                             + "s 第=" + String(index + 1) + " 句 轨=" + (isSecondary ? "次" : "主"))
+    }
 
     private func reload() {
-        guard let cue = currentCue else { return }
+        guard let cue = currentCue else {
+            text = ""
+            start = 0
+            end = 1
+            dirty = false
+            return
+        }
         text = cue.text
         start = cue.start
         end = cue.end

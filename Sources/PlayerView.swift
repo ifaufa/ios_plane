@@ -45,6 +45,7 @@ struct PlayerView: View {
     @State private var showCueEditor = false
     @State private var cueEditIndex = 0
     @State private var cueEditSecondary = false
+    @State private var cueEditTime: Double = 0
     @AppStorage("playback.sleepExit") private var sleepExitOnEnd = false
     @State private var customSleepText = ""
 
@@ -86,10 +87,20 @@ struct PlayerView: View {
                 VStack {
                     Spacer()
                     Button {
+                        let live = store.player.currentTime().seconds
+                        let seconds = live.isFinite ? live : subtitleTime
                         cueEditIndex = editable.index
                         cueEditSecondary = editable.isSecondary
+                        if let hit = subtitles.cueIndex(at: seconds, isSecondary: editable.isSecondary) {
+                            cueEditIndex = hit
+                        }
+                        cueEditTime = seconds
                         if store.isPlaying { store.player.pause() }
+                        subtitleTime = seconds
                         showCueEditor = true
+                        DiagnosticsLog.write("[字幕] 编辑目标 时间=" + String(format: "%.1f", seconds)
+                                             + "s 第=" + String(cueEditIndex + 1)
+                                             + " 句 轨=" + (editable.isSecondary ? "次" : "主"))
                     } label: {
                         Label("编辑这句", systemImage: "square.and.pencil")
                             .font(.caption2.weight(.semibold))
@@ -219,7 +230,8 @@ struct PlayerView: View {
         .sheet(isPresented: $showCueEditor) {
             SubtitleEditSheet(center: subtitles,
                               index: cueEditIndex,
-                              isSecondary: cueEditSecondary) { saved in
+                              isSecondary: cueEditSecondary,
+                              playheadTime: cueEditTime) { saved in
                 if saved, !store.isPlaying {
                     store.player.play()
                 }

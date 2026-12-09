@@ -204,6 +204,14 @@ final class SubtitleCenter: ObservableObject {
         return nil
     }
 
+    /// 指定轨在某个时间对应的句索引（供编辑时切换主/次使用）
+    func cueIndex(at time: Double, isSecondary: Bool, grace: Double = 3) -> Int? {
+        guard let currentVideoID else { return nil }
+        let track = isSecondary ? secondary : primary
+        guard let track, track.videoID == nil || track.videoID == currentVideoID else { return nil }
+        return locate(track: track, time: time, grace: grace)
+    }
+
     private func locate(track: SubtitleTrack, time: Double, grace: Double) -> Int? {
         let t = time - track.offset
         guard !track.cues.isEmpty else { return nil }
