@@ -22,6 +22,7 @@ struct ContentView: View {
     /// 「最近在看」显示条数
     @AppStorage("library.recentCount") private var recentCount = 5
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
+    @ObservedObject private var followStore = FollowStore.shared
     @State private var pendingLargeConvert: VideoItem?
 
 
@@ -68,6 +69,27 @@ struct ContentView: View {
                               systemImage: "exclamationmark.triangle")
                             .font(.footnote)
                             .foregroundStyle(.orange)
+                    }
+                }
+                if FeatureFlags.followEnabled {
+                    Section {
+                        NavigationLink {
+                            FollowListView()
+                        } label: {
+                            HStack {
+                                Label("追更", systemImage: "bell.badge")
+                                Spacer()
+                                let unread = followStore.unreadCount
+                                if unread > 0 {
+                                    Text(String(unread))
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.red, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                        }
                     }
                 }
                 downloadsSection
@@ -1449,6 +1471,8 @@ struct EngineSettingsView: View {
     @AppStorage("playback.sleepExit") private var sleepExit = false
     @AppStorage(FeatureFlags.ttsKey) private var ttsEnabled = false
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
+    @AppStorage(FeatureFlags.followKey) private var featureFollow = true
+    @AppStorage(FeatureFlags.followAutoDownloadKey) private var featureFollowAutoDownload = false
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
     @AppStorage(SubtitleSpeaker.duckKey) private var ttsDuck = true
@@ -1593,6 +1617,10 @@ struct EngineSettingsView: View {
                             Text("暂停播放（停在当前画面）").tag(false)
                             Text("退出播放器（回视频库，保存进度）").tag(true)
                         }
+                    }
+                    Toggle("追更监控", isOn: $featureFollow)
+                    if featureFollow {
+                        Toggle("自动下载新集", isOn: $featureFollowAutoDownload)
                     }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     NavigationLink("字幕管理") {

@@ -1060,7 +1060,31 @@ struct WebSnifferBrowser: View {
     @State private var showQueue = false
     @State private var extractHint: String?
     @State private var toast: String?
+    @State private var showFollowConfirm = false
+    @State private var followScout: FollowScout.Scout?
     @State private var toastTask: Task<Void, Never>?
+
+    /// 抓取当前页并识别剧集信息，弹出确认面板
+    private func prepareFollow() async {
+        guard let url = model.webView.url else {
+            toast = "请先打开剧集目录页"
+            return
+        }
+        var html: String?
+        if let value = try? await model.webView.evaluateJavaScript("document.documentElement.outerHTML") as? String {
+            html = value
+        }
+        guard let scout = await FollowScout.scout(pageURL: url, html: html) else {
+            followScout = FollowScout.Scout(seriesTitle: url.host ?? "未命名剧集",
+                                            latestEpisode: 1,
+                                            latestURL: nil,
+                                            pageURL: url)
+            showFollowConfirm = true
+            return
+        }
+        followScout = scout
+        showFollowConfirm = true
+    }
 
     var body: some View {
         NavigationStack {
@@ -1636,6 +1660,11 @@ private struct CandidateSheet: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
+            .sheet(isPresented: $showFollowConfirm) {
+                if let scout = followScout {
+                    FollowConfirmSheet(scout: scout)
+                }
+            }
             .sheet(item: $sheetKind) { kind in
                 switch kind {
                 case .titleAffix:
@@ -1649,6 +1678,14 @@ private struct CandidateSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        Task { await prepareFollow() }
+                    } label: {
+                        Label("追更此剧", systemImage: "bell.badge")
+                    }
+                    .disabled(model.webView.url == nil)
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {

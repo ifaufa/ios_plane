@@ -7,12 +7,16 @@ enum FeatureFlags {
     static let translateKey = "feature.subtitleTranslate"
     static let ttsKey = "feature.subtitleTTS"
     static let convertKey = "feature.convertToMP4"
+    static let followKey = "feature.follow"
+    static let followAutoDownloadKey = "feature.follow.autoDownload"
 
     static var sleepEnabled: Bool { bool(sleepKey, default: true) }
     static var asrEnabled: Bool { bool(asrKey, default: true) }
     static var translateEnabled: Bool { bool(translateKey, default: true) }
     static var ttsEnabled: Bool { bool(ttsKey, default: false) }
     static var convertEnabled: Bool { bool(convertKey, default: true) }
+    static var followEnabled: Bool { bool(followKey, default: true) }
+    static var followAutoDownloadEnabled: Bool { bool(followAutoDownloadKey, default: false) }
 
     private static func bool(_ key: String, default fallback: Bool) -> Bool {
         (UserDefaults.standard.object(forKey: key) as? Bool) ?? fallback

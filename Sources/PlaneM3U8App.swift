@@ -11,7 +11,10 @@ struct PlaneM3U8App: App {
             ContentView()
                 .environmentObject(library)
                 .environmentObject(downloads)
-                .onAppear { downloads.library = library }
+                .onAppear {
+                    downloads.library = library
+                    FollowScheduler.shared.checkOnLaunch()
+                }
         }
     }
 }
