@@ -68,6 +68,20 @@ struct SubtitleEditSheet: View {
                 }
 
                 Section {
+                    HStack {
+                        Button("← 上一句") { move(-1) }
+                            .buttonStyle(.bordered)
+                            .disabled(index <= 0)
+                        Spacer()
+                        Button("下一句 →") { move(1) }
+                            .buttonStyle(.bordered)
+                            .disabled(index >= total - 1)
+                    }
+                } footer: {
+                    Text("切换句子会先保存当前修改，下方文本与时间会同步刷新。")
+                }
+
+                Section {
                     timeRow(title: "起点", value: start) { start = max(0, start + $0) }
                     timeRow(title: "终点", value: end) { end = max(0, end + $0) }
                     HStack {
@@ -92,18 +106,6 @@ struct SubtitleEditSheet: View {
                         .disabled(total <= 1)
                 } header: {
                     Text("结构")
-                }
-
-                Section {
-                    HStack {
-                        Button("← 上一句") { move(-1) }
-                            .buttonStyle(.bordered)
-                            .disabled(index <= 0)
-                        Spacer()
-                        Button("下一句 →") { move(1) }
-                            .buttonStyle(.bordered)
-                            .disabled(index >= total - 1)
-                    }
                 }
 
                 Section {
