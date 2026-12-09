@@ -1115,11 +1115,22 @@ struct WebSnifferBrowser: View {
             .onDisappear { playback.ensurePlaying() }
             .navigationTitle("找视频")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showFollowConfirm) {
+                if let scout = followScout {
+                    FollowConfirmSheet(scout: scout)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        Task { await prepareFollow() }
+                    } label: {
+                        Image(systemName: "bell.badge")
+                    }
+                    .disabled(model.webView.url == nil)
                     Button { toggleBookmark() } label: {
                         Image(systemName: isBookmarked ? "star.fill" : "star")
                             .foregroundStyle(isBookmarked ? Color.yellow : Color.accentColor)
@@ -1660,11 +1671,6 @@ private struct CandidateSheet: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
-            .sheet(isPresented: $showFollowConfirm) {
-                if let scout = followScout {
-                    FollowConfirmSheet(scout: scout)
-                }
-            }
             .sheet(item: $sheetKind) { kind in
                 switch kind {
                 case .titleAffix:
@@ -1678,14 +1684,6 @@ private struct CandidateSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await prepareFollow() }
-                    } label: {
-                        Label("追更此剧", systemImage: "bell.badge")
-                    }
-                    .disabled(model.webView.url == nil)
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {

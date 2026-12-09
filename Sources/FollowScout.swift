@@ -43,7 +43,8 @@ enum FollowScout {
 
     /// 从目录页识别剧名 / 最新集 / 最新集地址
     static func scout(pageURL: URL, html: String?) async -> Scout? {
-        let source = html ?? (await fetchHTML(pageURL))
+        var source = html
+        if source == nil { source = await fetchHTML(pageURL) }
         guard let text = source, !text.isEmpty else { return nil }
 
         let title = pageTitle(from: text) ?? pageURL.host ?? "未命名剧集"

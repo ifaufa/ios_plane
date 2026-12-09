@@ -166,11 +166,13 @@ struct FollowConfirmSheet: View {
                     TextField("最新集号", text: $episode)
                         .keyboardType(.numberPad)
                 }
-                Section("下载地址") {
+                Section {
                     TextField("最新集的 m3u8 地址", text: $urlText, axis: .vertical)
                         .lineLimit(2...4)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                } header: {
+                    Text("下载地址")
                 } footer: {
                     Text("自动识别不一定准确，可手动修正。地址可留空，之后在追更列表里补。")
                 }
