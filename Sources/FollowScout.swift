@@ -153,7 +153,7 @@ enum FollowScout {
         guard let latest = numbers.max() else {
             return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .parseEmpty)
         }
-        let episodeURL = map[latest] ?? firstM3U8(in: text, base: url) ?? item.latestEpisodeURL
+        let episodeURL = map[latest] ?? firstM3U8(in: html, base: url) ?? item.latestEpisodeURL
         return Check(latest: max(latest, item.latestEpisode),
                      url: episodeURL,
                      ok: true,
