@@ -4,6 +4,7 @@ import SwiftUI
 struct FollowListView: View {
     @ObservedObject private var store = FollowStore.shared
     @State private var checking = false
+    @State private var missingTarget: FollowItem?
 
     var body: some View {
         List {
@@ -40,11 +41,17 @@ struct FollowListView: View {
                 .disabled(checking || store.items.isEmpty)
             }
         }
+        .sheet(item: $missingTarget) { item in
+            MissingEpisodesSheet(item: item)
+        }
         .task { await FollowScheduler.shared.checkAll(force: false) }
     }
 
     @ViewBuilder
     private func row(_ item: FollowItem) -> some View {
+        let ownedMax = FollowScheduler.shared.maxOwnedEpisode(seriesTitle: item.seriesTitle)
+        let pending = item.pendingNew
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(item.seriesTitle)
@@ -65,14 +72,19 @@ struct FollowListView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
             HStack(spacing: 8) {
                 Text("最新 第 \(item.latestEpisode) 集")
+                if ownedMax > 0 {
+                    Text("· 库内已拥有至 第\(ownedMax)集")
+                } else {
+                    Text("· 库内暂无")
+                }
                 if let last = item.lastCheckedAt {
-                    Text("·")
-                    Text(Self.relative(last))
+                    Text("· " + Self.relative(last))
                 }
                 if item.failureCount > 0 {
-                    Text("· 检查失败 \(item.failureCount) 次")
+                    Text("· 失败 \(item.failureCount) 次")
                         .foregroundStyle(.orange)
                 }
                 Spacer()
@@ -80,14 +92,39 @@ struct FollowListView: View {
             .font(.caption2)
             .foregroundStyle(.secondary)
 
-            HStack(spacing: 10) {
-                Button("下载本集") {
-                    download(item)
+            if !pending.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(pending.prefix(3), id: \.self) { episode in
+                        Button("第\(episode)集") {
+                            download(item, episode: episode)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .disabled(item.knownEpisodes[episode] == nil)
+                    }
+                    if pending.count > 3 {
+                        Text("+\(pending.count - 3)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .disabled(item.latestEpisodeURL == nil)
+            }
 
+            if !item.urlChanged.isEmpty {
+                Text("地址已更新：" + item.urlChanged.map { "第\($0)集" }.joined(separator: "、"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button("这一集（最新）") { download(item, episode: item.latestEpisode) }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .disabled(item.knownEpisodes[item.latestEpisode] == nil)
+                Button("补下缺失集") { missingTarget = item }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
                 if item.hasUnread {
                     Button("标记已读") { store.markRead(id: item.id) }
                         .font(.caption)
@@ -106,9 +143,7 @@ struct FollowListView: View {
         }
         .contextMenu {
             Button {
-                var copy = item
-                copy.enabled.toggle()
-                store.update(id: item.id) { $0.enabled = copy.enabled }
+                store.update(id: item.id) { $0.enabled.toggle() }
             } label: {
                 Label(item.enabled ? "暂停追更" : "恢复追更", systemImage: "pause.circle")
             }
@@ -125,12 +160,12 @@ struct FollowListView: View {
         }
     }
 
-    private func download(_ item: FollowItem) {
-        guard let text = item.latestEpisodeURL, let url = URL(string: text) else { return }
+    private func download(_ item: FollowItem, episode: Int) {
+        guard let text = item.knownEpisodes[episode], let url = URL(string: text) else { return }
         DownloadManager.shared.start(url: url,
-                                     title: item.seriesTitle + " 第" + String(item.latestEpisode) + "集")
-        store.markRead(id: item.id)
-        DiagnosticsLog.write("[追更] 手动下载 第 " + String(item.latestEpisode) + " 集")
+                                     title: item.seriesTitle + " 第" + String(episode) + "集")
+        store.markEpisodeHandled(id: item.id, episode: episode)
+        DiagnosticsLog.write("[追更] 手动下载 第 " + String(episode) + " 集")
     }
 
     private static func relative(_ date: Date) -> String {
@@ -139,6 +174,90 @@ struct FollowListView: View {
         if seconds < 3600 { return String(seconds / 60) + " 分钟前" }
         if seconds < 86400 { return String(seconds / 3600) + " 小时前" }
         return String(seconds / 86400) + " 天前"
+    }
+}
+
+/// 补下缺失集：逐集检查"页面有地址、库内没有"
+struct MissingEpisodesSheet: View {
+    let item: FollowItem
+    @ObservedObject private var store = FollowStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<Int> = []
+    @State private var loaded = false
+
+    private var list: [(episode: Int, url: String?)] {
+        FollowScheduler.shared.missingEpisodes(for: item)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if list.isEmpty {
+                    Text("没有缺失的集（库内已拥有，或页面未提供地址）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(list, id: \.episode) { row in
+                    HStack {
+                        Toggle(isOn: Binding(
+                            get: { selected.contains(row.episode) },
+                            set: { value in
+                                if value { selected.insert(row.episode) } else { selected.remove(row.episode) }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("第 \(row.episode) 集")
+                                if let url = row.url {
+                                    Text(url)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else {
+                                    Text("地址缺失，无法下载")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                        .disabled(row.url == nil)
+                    }
+                }
+            }
+            .navigationTitle("补下缺失集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("下载选中 \(selected.count)") { run() }
+                        .disabled(selected.isEmpty)
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("全选可下载") {
+                        selected = Set(list.filter { $0.url != nil }.map { $0.episode })
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .onAppear {
+            if !loaded {
+                loaded = true
+                selected = Set(list.filter { $0.url != nil }.map { $0.episode })
+            }
+        }
+    }
+
+    private func run() {
+        for episode in selected.sorted() {
+            guard let text = item.knownEpisodes[episode], let url = URL(string: text) else { continue }
+            DownloadManager.shared.start(url: url,
+                                         title: item.seriesTitle + " 第" + String(episode) + "集")
+            store.markEpisodeHandled(id: item.id, episode: episode)
+        }
+        DiagnosticsLog.write("[追更] 补下缺失集 " + String(selected.count) + " 集")
+        dismiss()
     }
 }
 
@@ -211,6 +330,7 @@ struct FollowConfirmSheet: View {
                              latestEpisodeURL: urlText.isEmpty ? nil : urlText)
         item.knownEpisodes = scout.episodeMap
         if let mapped = scout.episodeMap[number] { item.latestEpisodeURL = mapped }
+        item.lastSeenEpisode = number
         item.lastCheckedAt = Date()
         _ = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()

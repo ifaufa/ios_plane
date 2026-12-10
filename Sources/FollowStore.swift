@@ -15,6 +15,16 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var hasUnread: Bool = false
     /// 已知的集号 → 地址（用于判断"哪一集是新的"）
     var knownEpisodes: [Int: String] = [:]
+    /// 上次检查时页面的最新集（更新检测基准）
+    var lastSeenEpisode: Int?
+    /// 本次新增、尚未处理的集（精确到每一集）
+    var pendingNewEpisodes: [Int]?
+    /// 同集号但地址发生变化的集
+    var urlChangedEpisodes: [Int]?
+
+    var seenEdge: Int { lastSeenEpisode ?? latestEpisode }
+    var pendingNew: [Int] { pendingNewEpisodes ?? [] }
+    var urlChanged: [Int] { urlChangedEpisodes ?? [] }
 }
 
 @MainActor
@@ -64,28 +74,58 @@ final class FollowStore: ObservableObject {
         persist()
     }
 
-    /// 应用一次检查结果（map 为整页"集号→地址"表，用于精确定位与下载）
-    func apply(latest: Int, url: String?, map: [Int: String] = [:], id: UUID) {
-        if let index = items.firstIndex(where: { $0.id == id }) {
-            for (episode, link) in map {
-                items[index].knownEpisodes[episode] = link
-            }
-        }
+    /// 应用一次检查结果：更新页面集号/地址，并按"上次最新集+1…本次最新集"精确记录新增
+    func apply(pageLatest: Int, newRange: [Int], urlChanged: [Int], map: [Int: String], id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+
+        for (episode, link) in map {
+            items[index].knownEpisodes[episode] = link
+        }
         items[index].lastCheckedAt = Date()
         items[index].failureCount = 0
-        if latest > items[index].latestEpisode {
-            items[index].latestEpisode = latest
-            if let url { items[index].latestEpisodeURL = url }
-            items[index].hasUnread = true
-            FollowNotifier.notifyNewEpisode(series: items[index].seriesTitle,
-                                            episode: latest,
-                                            itemID: items[index].id)
-            FollowNotifier.updateBadge(unreadCount: unreadCount)
-            DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》更新到第 " + String(latest) + " 集")
-        } else if let url, items[index].latestEpisodeURL == nil {
-            items[index].latestEpisodeURL = url
+        if items[index].lastSeenEpisode == nil {
+            items[index].lastSeenEpisode = items[index].latestEpisode
         }
+        let seen = items[index].seenEdge
+
+        if pageLatest > seen {
+            items[index].lastSeenEpisode = pageLatest
+            items[index].latestEpisode = max(items[index].latestEpisode, pageLatest)
+            if let link = map[pageLatest] { items[index].latestEpisodeURL = link }
+            let fresh = newRange.filter { $0 > 0 }
+            items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []) + fresh
+            items[index].hasUnread = true
+            FollowNotifier.notifyEpisodes(series: items[index].seriesTitle,
+                                          episodes: fresh,
+                                          itemID: items[index].id)
+            FollowNotifier.updateBadge(unreadCount: unreadCount)
+            DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》新增 "
+                                 + fresh.map { "第" + String($0) + "集" }.joined(separator: "、"))
+        } else {
+            if pageLatest < seen {
+                items[index].lastSeenEpisode = pageLatest
+                DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle
+                                     + "》集号回退，基准调整为 " + String(pageLatest))
+            }
+            if let link = map[pageLatest], items[index].latestEpisodeURL == nil {
+                items[index].latestEpisodeURL = link
+            }
+        }
+
+        if !urlChanged.isEmpty {
+            items[index].urlChangedEpisodes = urlChanged
+            DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》地址已更新："
+                                 + urlChanged.map { "第" + String($0) + "集" }.joined(separator: "、"))
+        }
+        persist()
+    }
+
+    /// 标记某集已处理（下载/已读），并从待处理列表移除
+    func markEpisodeHandled(id: UUID, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []).filter { $0 != episode }
+        items[index].hasUnread = !(items[index].pendingNewEpisodes ?? []).isEmpty
+        FollowNotifier.updateBadge(unreadCount: unreadCount)
         persist()
     }
 
