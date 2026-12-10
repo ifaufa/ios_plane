@@ -6,8 +6,20 @@ struct FollowListView: View {
     @State private var checking = false
     @State private var missingTarget: FollowItem?
 
+    @ObservedObject private var scheduler = FollowScheduler.shared
+
     var body: some View {
         List {
+            if let progress = scheduler.progressText {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(progress)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             if store.items.isEmpty {
                 Section {
                     Text("还没有追更的剧集")

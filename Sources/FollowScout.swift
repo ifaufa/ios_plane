@@ -26,6 +26,9 @@ enum FollowScout {
         var ok: Bool
         var episodeMap: [Int: String] = [:]
         var failure: Failure?
+        /// 兜底成功后拿到的 Cookie/UA（用于回写订阅）
+        var cookies: [String: String] = [:]
+        var userAgent: String?
     }
 
     /// 第三方解析/跳转域名（不是真实媒体地址）
@@ -118,7 +121,7 @@ enum FollowScout {
                      episodeMap: map)
     }
 
-    static func check(_ item: FollowItem) async -> Check {
+    static func check(_ item: FollowItem, allowFallback: Bool = true) async -> Check {
         guard let url = URL(string: item.pageURL) else {
             return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .network)
         }
@@ -138,7 +141,9 @@ enum FollowScout {
         }
 
         // 2) 兜底：前台用隐藏 WKWebView 加载（可通过 Cloudflare 挑战）
-        if text == nil {
+        var fallbackCookies: [String: String] = [:]
+        var fallbackUA: String?
+        if text == nil, allowFallback {
             let active = await MainActor.run { UIApplication.shared.applicationState == .active }
             if active {
                 if let html = await FollowWebLoader.shared.html(from: url,
@@ -146,14 +151,20 @@ enum FollowScout {
                    !html.isEmpty {
                     text = html
                     failure = nil
-                    DiagnosticsLog.write("[追更] URLSession 失败（" + (failure?.rawValue ?? "-")
-                                         + "），已改用浏览器内加载成功")
+                    fallbackCookies = FollowWebLoader.shared.lastCookies
+                    fallbackUA = FollowWebLoader.shared.lastUserAgent
+                    DiagnosticsLog.write("[追更] 已改用浏览器内加载成功，凭证回写 "
+                                         + String(fallbackCookies.count) + " 个 Cookie")
+                } else {
+                    failure = .challenged
                 }
             }
         }
 
         guard let html = text else {
-            return Check(latest: item.latestEpisode, url: nil, ok: false, failure: failure ?? .network)
+            return Check(latest: item.latestEpisode, url: nil, ok: false,
+                         failure: failure ?? .network,
+                         cookies: fallbackCookies, userAgent: fallbackUA)
         }
 
         let map = episodeLinks(in: html, base: url)
@@ -165,7 +176,9 @@ enum FollowScout {
         return Check(latest: max(latest, item.latestEpisode),
                      url: episodeURL,
                      ok: true,
-                     episodeMap: map)
+                     episodeMap: map,
+                     cookies: fallbackCookies,
+                     userAgent: fallbackUA)
     }
 
     /// 200 状态下的 Cloudflare/验证中间页特征

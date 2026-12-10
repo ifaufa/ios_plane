@@ -1,18 +1,20 @@
 import Foundation
 import WebKit
 
-/// 前台兜底：用"挂在可见窗口上的隐藏 WKWebView"加载页面并轮询等待渲染完成
+/// 前台兜底：把隐藏 WKWebView 挂在可见窗口上，轮询等待 Cloudflare 挑战通过
 @MainActor
 final class FollowWebLoader: NSObject {
     static let shared = FollowWebLoader()
+
+    /// 成功后可回写的 Cookie / UA
+    private(set) var lastCookies: [String: String] = [:]
+    private(set) var lastUserAgent: String?
 
     private var isBusy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     private var webView: WKWebView?
-    private var hostView: UIView?
     private var finished = false
-    private var navigated = false
 
     // MARK: - 串行排队
 
@@ -30,20 +32,22 @@ final class FollowWebLoader: NSObject {
         if waiters.isEmpty {
             isBusy = false
         } else {
-            let next = waiters.removeFirst()
-            next.resume()
+            waiters.removeFirst().resume()
         }
     }
 
     // MARK: - 对外
 
-    func html(from url: URL, userAgent: String?, timeout: TimeInterval = 12) async -> String? {
+    func html(from url: URL, userAgent: String?, timeout: TimeInterval = 60) async -> String? {
         await acquire()
         defer { release() }
         return await load(url: url, userAgent: userAgent, timeout: timeout)
     }
 
     private func load(url: URL, userAgent: String?, timeout: TimeInterval) async -> String? {
+        lastCookies = [:]
+        lastUserAgent = userAgent
+
         guard let host = keyHostView() else {
             DiagnosticsLog.write("[追更] 兜底失败：没有可用窗口")
             return nil
@@ -60,44 +64,49 @@ final class FollowWebLoader: NSObject {
         }
         host.addSubview(view)
         webView = view
-        hostView = view
         finished = false
-        navigated = false
 
         view.load(URLRequest(url: url, timeoutInterval: timeout))
 
         let deadline = Date().addingTimeInterval(timeout)
-        var lastHTML: String?
+        var lastLog = Date()
         var lastMetrics = "title=-(未完成导航)"
+        var lastHTML: String?
 
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard !finished else { break }
             guard let metrics = await metrics() else { continue }
+
             lastMetrics = "title=\"" + metrics.title + "\" anchors=" + String(metrics.anchors)
                 + " m3u8=" + String(metrics.m3u8) + " bodyLen=" + String(metrics.bodyLen)
 
-            if metrics.m3u8 > 0 || (metrics.anchors > 20 && metrics.bodyLen > 1500) {
-                if let html = await documentHTML() {
-                    lastHTML = html
-                    DiagnosticsLog.write("[追更] 兜底加载成功 " + lastMetrics)
-                    cleanup()
-                    return html
-                }
+            if Date().timeIntervalSince(lastLog) >= 5 {
+                lastLog = Date()
+                DiagnosticsLog.write("[追更] 兜底进度 " + lastMetrics)
+            }
+
+            let isChallenge = metrics.title.contains("请稍候")
+                || metrics.title.lowercased().contains("just a moment")
+            let ready = metrics.m3u8 > 0
+                || (!isChallenge && metrics.anchors > 20 && metrics.bodyLen > 1500)
+            guard ready else { continue }
+
+            if let html = await documentHTML(), !html.isEmpty {
+                lastHTML = html
+                await captureCredentials()
+                DiagnosticsLog.write("[追更] 兜底加载成功 " + lastMetrics)
+                cleanup()
+                return html
             }
         }
 
+        // 超时：不再把挑战页当成功返回
         if let html = lastHTML, !html.isEmpty {
             cleanup()
             return html
         }
-        // 超时：再尝试取一次（可能是慢站点）
-        if let html = await documentHTML(), html.count > 500 {
-            DiagnosticsLog.write("[追更] 兜底超时取到部分内容 " + lastMetrics)
-            cleanup()
-            return html
-        }
-        DiagnosticsLog.write("[追更] 兜底失败（超时）" + lastMetrics)
+        DiagnosticsLog.write("[追更] 兜底失败：挑战未通过（" + String(Int(timeout)) + "s 超时）" + lastMetrics)
         cleanup()
         return nil
     }
@@ -155,6 +164,24 @@ final class FollowWebLoader: NSObject {
         return value as? String
     }
 
+    /// 成功后导出 Cookie（供后续 URLSession 快检查复用）
+    private func captureCredentials() async {
+        guard let view = webView else { return }
+        let store = view.configuration.websiteDataStore.httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { list in
+                continuation.resume(returning: list)
+            }
+        }
+        guard let host = view.url?.host else { return }
+        var jar: [String: String] = [:]
+        for cookie in cookies where host.contains(cookie.domain.replacingOccurrences(of: ".", with: "")) {
+            jar[cookie.name] = cookie.value
+        }
+        lastCookies = jar
+        lastUserAgent = view.customUserAgent ?? lastUserAgent
+    }
+
     // MARK: - 窗口
 
     private func keyHostView() -> UIView? {
@@ -169,15 +196,12 @@ final class FollowWebLoader: NSObject {
         webView?.stopLoading()
         webView?.removeFromSuperview()
         webView = nil
-        hostView = nil
         finished = true
     }
 }
 
 extension FollowWebLoader: WKNavigationDelegate {
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        navigated = true
-    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {}
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         DiagnosticsLog.write("[追更] 兜底导航失败：" + error.localizedDescription)

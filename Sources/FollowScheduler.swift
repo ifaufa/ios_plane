@@ -3,49 +3,74 @@ import SwiftUI
 
 /// 追更检查调度（前台）
 @MainActor
-final class FollowScheduler {
+final class FollowScheduler: ObservableObject {
     static let shared = FollowScheduler()
 
     /// 由 App 注入，用于判断"库内已拥有到第几集"
     weak var library: VideoLibrary?
 
-    /// 发现新集且订阅开了"自动下载"时回调（由界面注入，可空）
+    /// 手动检查时的进度文案
+    @Published private(set) var progressText: String?
+
     var onAutoDownload: ((FollowItem, Int, String) -> Void)?
 
     private var running = false
     private var lastLaunchCheck: Date?
+    private var launchTask: Task<Void, Never>?
 
+    /// 启动后延迟 30 秒再查，避免与首屏/播放器抢资源
     func checkOnLaunch() {
         guard FeatureFlags.followEnabled else { return }
         if let last = lastLaunchCheck, Date().timeIntervalSince(last) < 600 { return }
         lastLaunchCheck = Date()
-        Task { await checkAll(force: false) }
+        launchTask?.cancel()
+        launchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            DiagnosticsLog.write("[追更] 延迟启动 30s 后开始检查")
+            await self.checkAll(force: false)
+        }
     }
 
     func checkAll(force: Bool = true) async {
         guard FeatureFlags.followEnabled, !running else { return }
         running = true
-        defer { running = false }
+        defer {
+            running = false
+            progressText = nil
+        }
 
         let items = FollowStore.shared.items.filter { $0.enabled && isDue($0, force: force) }
         guard !items.isEmpty else { return }
-        DiagnosticsLog.write("[追更] 检查 " + String(items.count) + " 条")
 
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let fallbackLimit = lowPower ? 0 : 2
+        DiagnosticsLog.write("[追更] 检查 " + String(items.count) + " 条"
+                             + (lowPower ? "（低电量：跳过兜底）" : "（本轮兜底上限 \(fallbackLimit) 条）"))
+
+        var done = 0
         var index = 0
         while index < items.count {
             let batch = Array(items[index..<min(index + 2, items.count)])
+            let allowsFallback = index < fallbackLimit
             await withTaskGroup(of: Void.self) { group in
                 for item in batch {
                     group.addTask { @MainActor in
-                        await self.checkOne(item)
+                        await self.checkOne(item, force: force, allowFallback: allowsFallback)
                     }
                 }
             }
+            done += batch.count
             index += 2
+            if force {
+                progressText = "检查中 " + String(done) + "/" + String(items.count)
+            }
             if index < items.count {
                 try? await Task.sleep(nanoseconds: UInt64(Double.random(in: 1.0...2.0) * 1_000_000_000))
             }
         }
+
+        if force { progressText = nil }
     }
 
     private func isDue(_ item: FollowItem, force: Bool) -> Bool {
@@ -57,8 +82,12 @@ final class FollowScheduler {
 
     // MARK: - 单条检查
 
-    private func checkOne(_ item: FollowItem) async {
-        let result = await FollowScout.check(item)
+    private func checkOne(_ item: FollowItem, force: Bool, allowFallback: Bool) async {
+        if force {
+            progressText = "检查中：" + item.seriesTitle
+        }
+        let result = await FollowScout.check(item, allowFallback: allowFallback)
+
         guard result.ok else {
             let reason = result.failure?.rawValue
             FollowStore.shared.markFailure(id: item.id, reason: reason)
@@ -67,13 +96,22 @@ final class FollowScheduler {
             }
             return
         }
-        FollowStore.shared.update(id: item.id) { $0.lastFailureReason = nil }
+
+        // 兜底成功后回写 Cookie/UA，下次可走快通道
+        if !result.cookies.isEmpty {
+            FollowStore.shared.update(id: item.id) { stored in
+                stored.cookies = result.cookies
+                if let ua = result.userAgent, !ua.isEmpty { stored.userAgent = ua }
+                stored.lastFailureReason = nil
+            }
+        } else {
+            FollowStore.shared.update(id: item.id) { $0.lastFailureReason = nil }
+        }
 
         let pageLatest = result.latest
         let seen = item.seenEdge
         let newRange = pageLatest > seen ? Array((seen + 1)...pageLatest) : []
 
-        // 地址变更（同集号不同地址）
         var changed: [Int] = []
         for (episode, link) in result.episodeMap {
             if let old = item.knownEpisodes[episode], old != link, episode <= min(pageLatest, seen) {
@@ -88,7 +126,6 @@ final class FollowScheduler {
                                  map: result.episodeMap,
                                  id: item.id)
 
-        // 自动下载：仅本次新增集，跳过库内已拥有，单次最多 5 集
         guard item.autoDownload || FeatureFlags.followAutoDownloadEnabled else { return }
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)
         var queue: [(Int, String)] = []
@@ -115,7 +152,6 @@ final class FollowScheduler {
 
     // MARK: - 库内已有集
 
-    /// 库里该系列已有的集号集合（按 EpisodeIndex 归一化剧名匹配）
     func ownedEpisodes(seriesTitle: String) -> Set<Int> {
         guard let library else { return [] }
         let target = EpisodeIndex.parse(seriesTitle)
@@ -132,12 +168,10 @@ final class FollowScheduler {
         return result
     }
 
-    /// 库内已拥有的最大集号（没有则为 0）
     func maxOwnedEpisode(seriesTitle: String) -> Int {
         ownedEpisodes(seriesTitle: seriesTitle).max() ?? 0
     }
 
-    /// 列表用：库内最大集号 + 1 … 页面最新集
     func availableEpisodes(for item: FollowItem) -> [(episode: Int, url: String?)] {
         let ownedMax = maxOwnedEpisode(seriesTitle: item.seriesTitle)
         let latest = max(item.latestEpisode, item.seenEdge)
@@ -145,7 +179,6 @@ final class FollowScheduler {
         return (ownedMax + 1...latest).map { ($0, item.knownEpisodes[$0]) }
     }
 
-    /// 补下缺失集用：1 … 页面最新集 逐集状态
     func episodeRows(for item: FollowItem) -> [(episode: Int, url: String?, owned: Bool)] {
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)
         let latest = max(item.latestEpisode, item.seenEdge)
