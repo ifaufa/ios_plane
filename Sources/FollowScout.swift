@@ -121,7 +121,9 @@ enum FollowScout {
                      episodeMap: map)
     }
 
-    static func check(_ item: FollowItem, allowFallback: Bool = true) async -> Check {
+    static func check(_ item: FollowItem,
+                      allowFallback: Bool = true,
+                      timeout: TimeInterval = 60) async -> Check {
         guard let url = URL(string: item.pageURL) else {
             return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .network)
         }
@@ -147,7 +149,8 @@ enum FollowScout {
             let active = await MainActor.run { UIApplication.shared.applicationState == .active }
             if active {
                 if let html = await FollowWebLoader.shared.html(from: url,
-                                                               userAgent: item.userAgent),
+                                                               userAgent: item.userAgent,
+                                                               timeout: timeout),
                    !html.isEmpty {
                     text = html
                     failure = nil

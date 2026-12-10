@@ -27,6 +27,10 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var userAgent: String?
     /// 最近一次失败原因
     var lastFailureReason: String?
+    /// 最近一次"获得兜底名额"的时间（用于轮转）
+    var lastFallbackAt: Date?
+    /// 本轮因名额不足而未做兜底，等待下一轮
+    var pendingFallback: Bool?
 
     var seenEdge: Int { lastSeenEpisode ?? latestEpisode }
     var pendingNew: [Int] { pendingNewEpisodes ?? [] }
@@ -132,6 +136,22 @@ final class FollowStore: ObservableObject {
         items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []).filter { $0 != episode }
         items[index].hasUnread = !(items[index].pendingNewEpisodes ?? []).isEmpty
         FollowNotifier.updateBadge(unreadCount: unreadCount)
+        persist()
+    }
+
+    /// 因名额不足未做兜底：不计失败、不改 lastCheckedAt，保持"待兜底"
+    func markPendingFallback(id: UUID, reason: String? = nil) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].pendingFallback = true
+        if let reason { items[index].lastFailureReason = reason }
+        persist()
+    }
+
+    /// 记录本轮已消耗兜底名额（用于轮转）
+    func markFallbackAttempt(id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].lastFallbackAt = Date()
+        items[index].pendingFallback = false
         persist()
     }
 

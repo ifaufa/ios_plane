@@ -6,10 +6,12 @@ import SwiftUI
 final class FollowScheduler: ObservableObject {
     static let shared = FollowScheduler()
 
+    static let fallbackCountKey = "follow.fallbackCount"
+    static let fallbackTimeoutKey = "follow.fallbackTimeout"
+
     /// 由 App 注入，用于判断"库内已拥有到第几集"
     weak var library: VideoLibrary?
 
-    /// 手动检查时的进度文案
     @Published private(set) var progressText: String?
 
     var onAutoDownload: ((FollowItem, Int, String) -> Void)?
@@ -18,7 +20,15 @@ final class FollowScheduler: ObservableObject {
     private var lastLaunchCheck: Date?
     private var launchTask: Task<Void, Never>?
 
-    /// 启动后延迟 30 秒再查，避免与首屏/播放器抢资源
+    private var fallbackLimit: Int {
+        min(6, max(1, (UserDefaults.standard.object(forKey: Self.fallbackCountKey) as? Int) ?? 2))
+    }
+
+    private var fallbackTimeout: TimeInterval {
+        let value = (UserDefaults.standard.object(forKey: Self.fallbackTimeoutKey) as? Int) ?? 60
+        return TimeInterval(min(180, max(30, value)))
+    }
+
     func checkOnLaunch() {
         guard FeatureFlags.followEnabled else { return }
         if let last = lastLaunchCheck, Date().timeIntervalSince(last) < 600 { return }
@@ -44,19 +54,23 @@ final class FollowScheduler: ObservableObject {
         guard !items.isEmpty else { return }
 
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let fallbackLimit = lowPower ? 0 : 2
+        let limit = lowPower ? 0 : fallbackLimit
+        let allowed = fallbackCandidates(from: items, limit: limit)
+        let timeout = fallbackTimeout
+
         DiagnosticsLog.write("[追更] 检查 " + String(items.count) + " 条"
-                             + (lowPower ? "（低电量：跳过兜底）" : "（本轮兜底上限 \(fallbackLimit) 条）"))
+                             + (lowPower ? "（低电量：跳过兜底）"
+                                         : "（本轮兜底 \(allowed.count)/\(limit) 条，超时 \(Int(timeout))s）"))
 
         var done = 0
         var index = 0
         while index < items.count {
             let batch = Array(items[index..<min(index + 2, items.count)])
-            let allowsFallback = index < fallbackLimit
             await withTaskGroup(of: Void.self) { group in
                 for item in batch {
+                    let allow = allowed.contains(item.id)
                     group.addTask { @MainActor in
-                        await self.checkOne(item, force: force, allowFallback: allowsFallback)
+                        await self.checkOne(item, force: force, allowFallback: allow, timeout: timeout)
                     }
                 }
             }
@@ -73,8 +87,28 @@ final class FollowScheduler: ObservableObject {
         if force { progressText = nil }
     }
 
+    /// 挑本轮有兜底名额的条目：待兜底优先 → CF 失败优先 → 最久没轮到者优先
+    private func fallbackCandidates(from items: [FollowItem], limit: Int) -> Set<UUID> {
+        guard limit > 0 else { return [] }
+        let sorted = items.sorted { a, b in
+            let ap = (a.pendingFallback == true) ? 0 : 1
+            let bp = (b.pendingFallback == true) ? 0 : 1
+            if ap != bp { return ap < bp }
+
+            let ac = (a.lastFailureReason == FollowScout.Failure.challenged.rawValue) ? 0 : 1
+            let bc = (b.lastFailureReason == FollowScout.Failure.challenged.rawValue) ? 0 : 1
+            if ac != bc { return ac < bc }
+
+            let ad = a.lastFallbackAt ?? .distantPast
+            let bd = b.lastFallbackAt ?? .distantPast
+            return ad < bd
+        }
+        return Set(sorted.prefix(limit).map { $0.id })
+    }
+
     private func isDue(_ item: FollowItem, force: Bool) -> Bool {
         if force { return true }
+        if item.pendingFallback == true { return true }
         guard let last = item.lastCheckedAt else { return true }
         let base: TimeInterval = item.failureCount >= 3 ? 6 * 3600 : 30 * 60
         return Date().timeIntervalSince(last) >= base
@@ -82,30 +116,44 @@ final class FollowScheduler: ObservableObject {
 
     // MARK: - 单条检查
 
-    private func checkOne(_ item: FollowItem, force: Bool, allowFallback: Bool) async {
+    private func checkOne(_ item: FollowItem, force: Bool, allowFallback: Bool, timeout: TimeInterval) async {
         if force {
-            progressText = "检查中：" + item.seriesTitle
+            progressText = allowFallback ? ("验证中：" + item.seriesTitle) : ("检查中：" + item.seriesTitle)
         }
-        let result = await FollowScout.check(item, allowFallback: allowFallback)
+        let result = await FollowScout.check(item, allowFallback: allowFallback, timeout: timeout)
 
         guard result.ok else {
-            let reason = result.failure?.rawValue
-            FollowStore.shared.markFailure(id: item.id, reason: reason)
+            let reason = result.failure
+            let challengeLike = (reason == .challenged || reason == .rejected)
+            if challengeLike, !allowFallback {
+                // 名额不足：不算失败，保持待兜底，下一轮优先
+                FollowStore.shared.markPendingFallback(id: item.id, reason: reason?.rawValue)
+                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》待兜底（本轮名额已用完，顺延下一轮）")
+                return
+            }
+            FollowStore.shared.markFailure(id: item.id, reason: reason?.rawValue)
             if let reason {
-                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》检查失败：" + reason)
+                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》检查失败：" + reason.rawValue)
             }
             return
         }
 
-        // 兜底成功后回写 Cookie/UA，下次可走快通道
+        if allowFallback {
+            FollowStore.shared.markFallbackAttempt(id: item.id)
+        }
+
         if !result.cookies.isEmpty {
             FollowStore.shared.update(id: item.id) { stored in
                 stored.cookies = result.cookies
                 if let ua = result.userAgent, !ua.isEmpty { stored.userAgent = ua }
                 stored.lastFailureReason = nil
+                stored.pendingFallback = false
             }
         } else {
-            FollowStore.shared.update(id: item.id) { $0.lastFailureReason = nil }
+            FollowStore.shared.update(id: item.id) {
+                $0.lastFailureReason = nil
+                $0.pendingFallback = false
+            }
         }
 
         let pageLatest = result.latest

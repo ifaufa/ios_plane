@@ -1473,6 +1473,8 @@ struct EngineSettingsView: View {
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
     @AppStorage(FeatureFlags.followKey) private var featureFollow = true
     @AppStorage(FeatureFlags.followAutoDownloadKey) private var featureFollowAutoDownload = false
+    @AppStorage(FollowScheduler.fallbackCountKey) private var followFallbackCount = 2
+    @AppStorage(FollowScheduler.fallbackTimeoutKey) private var followFallbackTimeout = 60
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
     @AppStorage(SubtitleSpeaker.queueKey) private var ttsQueue = true
     @AppStorage(SubtitleSpeaker.duckKey) private var ttsDuck = true
@@ -1621,6 +1623,16 @@ struct EngineSettingsView: View {
                     Toggle("追更监控", isOn: $featureFollow)
                     if featureFollow {
                         Toggle("自动下载新集", isOn: $featureFollowAutoDownload)
+                        Picker("每轮浏览器验证条数", selection: $followFallbackCount) {
+                            ForEach(1...6, id: \.self) { value in
+                                Text("\(value) 条").tag(value)
+                            }
+                        }
+                        Picker("单条验证超时", selection: $followFallbackTimeout) {
+                            ForEach([60, 90, 120, 150, 180], id: \.self) { value in
+                                Text("\(value) 秒").tag(value)
+                            }
+                        }
                     }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     NavigationLink("字幕管理") {
