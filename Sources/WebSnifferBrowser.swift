@@ -1041,6 +1041,26 @@ struct WebViewContainer: UIViewRepresentable {
 
 // MARK: - 页面
 
+private enum BrowserSheet: Identifiable {
+    case history
+    case bookmarks
+    case candidates
+    case queue
+    case headers
+    case follow(FollowScout.Scout)
+
+    var id: String {
+        switch self {
+        case .history: return "history"
+        case .bookmarks: return "bookmarks"
+        case .candidates: return "candidates"
+        case .queue: return "queue"
+        case .headers: return "headers"
+        case .follow(let scout): return "follow-" + scout.pageURL.absoluteString
+        }
+    }
+}
+
 struct WebSnifferBrowser: View {
     @ObservedObject private var playback = PlaybackStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -1051,13 +1071,9 @@ struct WebSnifferBrowser: View {
     @StateObject private var adBlocker = AdBlocker.shared
 
     @State private var address = ""
-    @State private var showCandidates = false
-    @State private var showHistory = false
+    @State private var sheetRoute: BrowserSheet?
     @State private var showClearCandidatesConfirm = false
     @State private var pendingClearSource: Candidate.Source?
-    @State private var showHeaders = false
-    @State private var showBookmarks = false
-    @State private var showQueue = false
     @State private var extractHint: String?
     @State private var toast: String?
     @State private var showFollowConfirm = false
@@ -1074,16 +1090,15 @@ struct WebSnifferBrowser: View {
         if let value = try? await model.webView.evaluateJavaScript("document.documentElement.outerHTML") as? String {
             html = value
         }
-        guard let scout = await FollowScout.scout(pageURL: url, html: html) else {
-            followScout = FollowScout.Scout(seriesTitle: url.host ?? "未命名剧集",
-                                            latestEpisode: 1,
-                                            latestURL: nil,
-                                            pageURL: url)
-            showFollowConfirm = true
-            return
+        if let scout = await FollowScout.scout(pageURL: url, html: html) {
+            sheetRoute = .follow(scout)
+        } else {
+            let fallback = FollowScout.Scout(seriesTitle: url.host ?? "未命名剧集",
+                                             latestEpisode: 1,
+                                             latestURL: nil,
+                                             pageURL: url)
+            sheetRoute = .follow(fallback)
         }
-        followScout = scout
-        showFollowConfirm = true
     }
 
     var body: some View {
@@ -1115,11 +1130,6 @@ struct WebSnifferBrowser: View {
             .onDisappear { playback.ensurePlaying() }
             .navigationTitle("找视频")
             .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showFollowConfirm) {
-                if let scout = followScout {
-                    FollowConfirmSheet(scout: scout)
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -1136,13 +1146,13 @@ struct WebSnifferBrowser: View {
                             .foregroundStyle(isBookmarked ? Color.yellow : Color.accentColor)
                     }
                     adBlockMenu
-                    Button { showHistory = true } label: {
+                    Button { sheetRoute = .history } label: {
                         Image(systemName: "clock.arrow.circlepath")
                     }
-                    Button { showBookmarks = true } label: {
+                    Button { sheetRoute = .bookmarks } label: {
                         Image(systemName: "book")
                     }
-                    Button { showHeaders = true } label: {
+                    Button { sheetRoute = .headers } label: {
                         Image(systemName: "slider.horizontal.3")
                     }
                     Menu {
@@ -1176,59 +1186,60 @@ struct WebSnifferBrowser: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
-            .sheet(isPresented: $showHistory) {
-                BrowserHistorySheet(model: model) { url in
-                    address = url
-                    guard let parsed = URL(string: url) else { return }
-                    if url.lowercased().contains(".m3u8") {
-                        model.addManual(parsed)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            showCandidates = true
-                        }
-                    } else {
-                        model.load(parsed)
-                    }
-                }
-            }
-            .sheet(isPresented: $showBookmarks) {
-                BookmarksSheet(store: bookmarks) { url in
-                    address = url
-                    guard let parsed = URL(string: url) else { return }
-                    if url.lowercased().contains(".m3u8") {
-                        // 收藏的是直链：直接进候选，而不是把播放列表当网页显示
-                        model.addManual(parsed)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            showCandidates = true
-                        }
-                    } else {
-                        model.load(parsed)
-                    }
-                }
-            }
-            .sheet(isPresented: $showCandidates) {
-                CandidateSheet(model: model, library: library) { items in
-                    for item in items {
-                        Task {
-                        let verdict = await CodecProbe.probe(playlistURL: item.url, codecsHint: nil)
-                        DiagnosticsLog.write("[编码预检] \(item.title) \(verdict.detail) 支持=\(verdict.supported)")
-                        await MainActor.run {
-                            downloads.start(url: item.url,
-                                            title: item.title,
-                                            codecStatus: AddDownloadView.codecStatusText(verdict))
+            .sheet(item: $sheetRoute) { route in
+                switch route {
+                case .history:
+                    BrowserHistorySheet(model: model) { url in
+                        address = url
+                        guard let parsed = URL(string: url) else { return }
+                        if url.lowercased().contains(".m3u8") {
+                            model.addManual(parsed)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                sheetRoute = .candidates
+                            }
+                        } else {
+                            model.load(parsed)
                         }
                     }
+                case .bookmarks:
+                    BookmarksSheet(store: bookmarks) { url in
+                        address = url
+                        guard let parsed = URL(string: url) else { return }
+                        if url.lowercased().contains(".m3u8") {
+                            // 收藏的是直链：直接进候选，而不是把播放列表当网页显示
+                            model.addManual(parsed)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                sheetRoute = .candidates
+                            }
+                        } else {
+                            model.load(parsed)
+                        }
                     }
-                    model.markAdded(urls: items.map { $0.url.absoluteString })
-                    model.clearSelection()
-                    showCandidates = false
-                    showToast("已加入下载队列 \(items.count) 个")
+                case .candidates:
+                    CandidateSheet(model: model, library: library) { items in
+                        for item in items {
+                            Task {
+                                let verdict = await CodecProbe.probe(playlistURL: item.url, codecsHint: nil)
+                                DiagnosticsLog.write("[编码预检] \(item.title) \(verdict.detail) 支持=\(verdict.supported)")
+                                await MainActor.run {
+                                    downloads.start(url: item.url,
+                                                    title: item.title,
+                                                    codecStatus: AddDownloadView.codecStatusText(verdict))
+                                }
+                            }
+                        }
+                        model.markAdded(urls: items.map { $0.url.absoluteString })
+                        model.clearSelection()
+                        sheetRoute = nil
+                        showToast("已加入下载队列 \(items.count) 个")
+                    }
+                case .queue:
+                    QueueOverviewSheet()
+                case .headers:
+                    HeadersSettingsView()
+                case .follow(let scout):
+                    FollowConfirmSheet(scout: scout)
                 }
-            }
-            .sheet(isPresented: $showQueue) {
-                QueueOverviewSheet()
-            }
-            .sheet(isPresented: $showHeaders) {
-                HeadersSettingsView()
             }
             .alert("提取结果", isPresented: Binding(
                 get: { extractHint != nil },
@@ -1323,14 +1334,14 @@ struct WebSnifferBrowser: View {
 
             if !downloads.tasks.isEmpty {
                 Button {
-                    showQueue = true
+                    sheetRoute = .queue
                 } label: {
                     Label("下载中 \(downloads.activeCount)", systemImage: "arrow.down.circle")
                 }
             }
 
             Button {
-                showCandidates = true
+                sheetRoute = .candidates
             } label: {
                 Label("\(model.candidates.count)", systemImage: "antenna.radiowaves.left.and.right")
             }
@@ -1355,7 +1366,7 @@ struct WebSnifferBrowser: View {
     private func extractFromPage() {
         model.extractFromPage { summary, usedCache, preview in
             if summary.hasVisibleChange {
-                showCandidates = true
+                sheetRoute = .candidates
             }
             var text = summary.feedback
             if usedCache, !preview.isEmpty {
@@ -1368,7 +1379,7 @@ struct WebSnifferBrowser: View {
     private func pasteFromClipboard() {
         let summary = model.addFromClipboard()
         if summary.hasVisibleChange {
-            showCandidates = true
+            sheetRoute = .candidates
         }
         showToast(summary.feedback)
     }
@@ -1406,7 +1417,7 @@ struct WebSnifferBrowser: View {
         address = resolved.url.absoluteString
         if resolved.url.absoluteString.lowercased().contains(".m3u8") {
             model.addManual(url)
-            showCandidates = true
+            sheetRoute = .candidates
         } else {
             model.load(url, fallbackHTTP: resolved.autoHTTPS)
         }

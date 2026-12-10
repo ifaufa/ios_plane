@@ -167,6 +167,12 @@ struct FollowConfirmSheet: View {
                         .keyboardType(.numberPad)
                 }
                 Section {
+                    if urlText.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Label("未识别到下载地址，请手动填写，否则「下载本集」不可用",
+                              systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     TextField("最新集的 m3u8 地址", text: $urlText, axis: .vertical)
                         .lineLimit(2...4)
                         .autocorrectionDisabled()
@@ -183,6 +189,11 @@ struct FollowConfirmSheet: View {
             }
             .navigationTitle("追更此剧")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                DiagnosticsLog.write("[追更] 面板已呈现 剧名=" + scout.seriesTitle
+                                     + " 集号=" + String(scout.latestEpisode)
+                                     + " 地址=" + (scout.latestURL == nil ? "无" : "有"))
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
