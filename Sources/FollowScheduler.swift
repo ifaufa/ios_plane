@@ -60,7 +60,7 @@ final class FollowScheduler {
             return
         }
         let before = item.latestEpisode
-        FollowStore.shared.apply(latest: result.latest, url: result.url, id: item.id)
+        FollowStore.shared.apply(latest: result.latest, url: result.url, map: result.episodeMap, id: item.id)
         let auto = item.autoDownload || FeatureFlags.followAutoDownloadEnabled
         if result.latest > before, auto, let text = result.url, let url = URL(string: text) {
             DownloadManager.shared.start(url: url,

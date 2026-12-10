@@ -209,6 +209,8 @@ struct FollowConfirmSheet: View {
                              pageURL: scout.pageURL.absoluteString,
                              latestEpisode: number,
                              latestEpisodeURL: urlText.isEmpty ? nil : urlText)
+        item.knownEpisodes = scout.episodeMap
+        if let mapped = scout.episodeMap[number] { item.latestEpisodeURL = mapped }
         item.lastCheckedAt = Date()
         _ = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()

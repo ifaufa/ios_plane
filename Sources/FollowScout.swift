@@ -1,19 +1,26 @@
 import Foundation
 
-/// 页面抓取与集号识别
+/// 页面抓取与集号/地址识别
 enum FollowScout {
     struct Scout {
         var seriesTitle: String
         var latestEpisode: Int
         var latestURL: String?
         var pageURL: URL
+        var episodeMap: [Int: String] = [:]
     }
 
     struct Check {
         var latest: Int
         var url: String?
         var ok: Bool
+        var episodeMap: [Int: String] = [:]
     }
+
+    /// 第三方解析/跳转域名（不是真实媒体地址）
+    private static let blockedHosts = [
+        "hhjiexi", "hhzyjiexi", "jiexi", "parse", "jx.", "player.jx"
+    ]
 
     // MARK: - 抓取
 
@@ -41,7 +48,6 @@ enum FollowScout {
 
     // MARK: - 识别
 
-    /// 从目录页识别剧名 / 最新集 / 最新集地址
     static func scout(pageURL: URL, html: String?) async -> Scout? {
         var source = html
         if source == nil { source = await fetchHTML(pageURL) }
@@ -49,42 +55,135 @@ enum FollowScout {
 
         let title = pageTitle(from: text) ?? pageURL.host ?? "未命名剧集"
         let series = normalizeSeries(title)
+        let map = episodeLinks(in: text, base: pageURL)
 
-        let episodes = episodeNumbers(in: text)
-        guard let latest = episodes.max() else { return nil }
-        let url = m3u8URL(in: text, nearEpisode: latest, base: pageURL) ?? firstM3U8(in: text, base: pageURL)
+        let latest: Int
+        let url: String?
+        if let maxKey = map.keys.max() {
+            latest = maxKey
+            url = map[maxKey]
+        } else if let fallback = episodeNumbers(in: text).max() {
+            latest = fallback
+            url = firstM3U8(in: text, base: pageURL)
+        } else {
+            return nil
+        }
 
         DiagnosticsLog.write("[追更] 识别《" + series + "》最新第 " + String(latest) + " 集"
+                             + " 地址表=" + String(map.count) + " 条"
                              + (url == nil ? "（未找到地址）" : ""))
-        return Scout(seriesTitle: series, latestEpisode: latest, latestURL: url, pageURL: pageURL)
+        return Scout(seriesTitle: series,
+                     latestEpisode: latest,
+                     latestURL: url,
+                     pageURL: pageURL,
+                     episodeMap: map)
     }
 
-    /// 按订阅检查是否有新集
     static func check(_ item: FollowItem) async -> Check {
-        guard let url = URL(string: item.pageURL) else { return Check(latest: item.latestEpisode, url: nil, ok: false) }
+        guard let url = URL(string: item.pageURL) else {
+            return Check(latest: item.latestEpisode, url: nil, ok: false)
+        }
         guard let text = await fetchHTML(url) else {
             return Check(latest: item.latestEpisode, url: nil, ok: false)
         }
-        let numbers = episodeNumbers(in: text)
+        let map = episodeLinks(in: text, base: url)
+        let numbers = map.isEmpty ? episodeNumbers(in: text) : Array(map.keys)
         guard let latest = numbers.max() else {
             return Check(latest: item.latestEpisode, url: nil, ok: false)
         }
-        let episodeURL = m3u8URL(in: text, nearEpisode: latest, base: url) ?? firstM3U8(in: text, base: url)
+        let episodeURL = map[latest] ?? firstM3U8(in: text, base: url) ?? item.latestEpisodeURL
         return Check(latest: max(latest, item.latestEpisode),
-                     url: episodeURL ?? item.latestEpisodeURL,
-                     ok: true)
+                     url: episodeURL,
+                     ok: true,
+                     episodeMap: map)
+    }
+
+    // MARK: - 锚点配对（核心）
+
+    /// 解析 <a href="*.m3u8">内文本（第N集） → {集号: 地址}
+    static func episodeLinks(in html: String, base: URL) -> [Int: String] {
+        var result: [Int: String] = [:]
+        let pattern = "<a\\b[^>]*href=[\"']([^\"']+?\\.m3u8[^\"']*)[\"'][^>]*>(.*?)</a>"
+        guard let regex = try? NSRegularExpression(pattern: pattern,
+                                                   options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+            return result
+        }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 2,
+                  let hrefRange = Range(match.range(at: 1), in: html),
+                  let innerRange = Range(match.range(at: 2), in: html) else { continue }
+            let href = String(html[hrefRange])
+            guard let absolute = absoluteURL(href, base: base),
+                  !isBlocked(absolute) else { continue }
+
+            let inner = stripTags(String(html[innerRange]))
+            guard let episode = episodeNumber(fromLabel: inner), episode > 0 else { continue }
+            if result[episode] == nil { result[episode] = absolute }
+        }
+        return result
+    }
+
+    /// 从链接文本里取集号：第9集 / 第九集 / EP09 / S01E09 / 09
+    static func episodeNumber(fromLabel raw: String) -> Int? {
+        let text = raw.replacingOccurrences(of: "$", with: " ")
+            .replacingOccurrences(of: "\u{3000}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        // 阿拉伯数字
+        let patterns = ["第\\s*(\\d{1,4})\\s*[集话話期]",
+                        "(?i)\\bEP?\\.?\\s*(\\d{1,4})\\b",
+                        "(?i)\\bS\\d{1,2}\\s*E(\\d{1,4})\\b"]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+               match.numberOfRanges > 1,
+               let sub = Range(match.range(at: 1), in: text),
+               let value = Int(text[sub]), value > 0 {
+                return value
+            }
+        }
+
+        // 中文数字（第九集 / 第十集 / 第二十集）
+        if let regex = try? NSRegularExpression(pattern: "第\\s*([一二三四五六七八九十百零〇两]{1,6})\\s*[集话話]"),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+           match.numberOfRanges > 1,
+           let sub = Range(match.range(at: 1), in: text),
+           let value = chineseNumber(String(text[sub])) {
+            return value
+        }
+
+        // 纯数字（如 "09"）
+        let digits = text.filter { $0.isNumber }
+        if digits.count == text.count, let value = Int(digits), value > 0, value < 5000 {
+            return value
+        }
+        return nil
+    }
+
+    private static func chineseNumber(_ text: String) -> Int? {
+        let map: [Character: Int] = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                                     "六": 6, "七": 7, "八": 8, "九": 9, "零": 0, "〇": 0]
+        if text == "十" { return 10 }
+        if let index = text.firstIndex(of: "十") {
+            let before = String(text[text.startIndex..<index])
+            let after = String(text[text.index(after: index)...])
+            let tens = before.isEmpty ? 1 : (map[before.first!] ?? 0)
+            let ones = after.isEmpty ? 0 : (map[after.first!] ?? 0)
+            return tens * 10 + ones
+        }
+        return map[text.first!]
     }
 
     // MARK: - 文本处理
 
-    /// 集号提取：第12集 / 第12话 / EP12 / E12 / 12.m3u8
     static func episodeNumbers(in text: String) -> [Int] {
         var result: [Int] = []
         let patterns = [
             "第\\s*(\\d{1,4})\\s*[集话話期]",
             "(?i)\\bEP?\\.?\\s*(\\d{1,4})\\b",
-            "(?i)\\bS\\d{1,2}E(\\d{1,4})\\b",
-            "[/_\\-](\\d{1,4})\\.m3u8"
+            "(?i)\\bS\\d{1,2}E(\\d{1,4})\\b"
         ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
@@ -103,23 +202,9 @@ enum FollowScout {
         guard let regex = try? NSRegularExpression(pattern: "[^\"'\\s<>()]+?\\.m3u8(\\?[^\"'\\s<>()]*)?"),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
               let range = Range(match.range, in: text) else { return nil }
-        return absolute(String(text[range]), base: base)
-    }
-
-    /// 优先找"靠近该集号"的 m3u8
-    static func m3u8URL(in text: String, nearEpisode: Int, base: URL) -> String? {
-        let patterns = ["第\\s*" + String(nearEpisode) + "\\s*[集话話]",
-                        "EP?\\.?\\s*" + String(nearEpisode) + "\\b",
-                        "[/_\\-]" + String(nearEpisode) + "\\.m3u8"]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
-            let full = NSRange(text.startIndex..<text.endIndex, in: text)
-            guard let match = regex.firstMatch(in: text, range: full),
-                  let matchRange = Range(match.range, in: text) else { continue }
-            let tail = text[matchRange.upperBound...].prefix(1500)
-            if let url = firstM3U8(in: String(tail), base: base) { return url }
-        }
-        return nil
+        let raw = String(text[range])
+        guard let absolute = absoluteURL(raw, base: base), !isBlocked(absolute) else { return nil }
+        return absolute
     }
 
     static func pageTitle(from html: String) -> String? {
@@ -127,13 +212,13 @@ enum FollowScout {
                                                    options: [.caseInsensitive, .dotMatchesLineSeparators]),
               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
               let range = Range(match.range(at: 1), in: html) else { return nil }
-        return String(html[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripTags(String(html[range])).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 剧名归一化：去掉"第N集""在线观看""_高清"等噪音
     static func normalizeSeries(_ raw: String) -> String {
         var text = raw
-        let noise = ["在线观看", "免费观看", "高清", "完整版", "全集", "更新至", "手机版", " - ", "|", "_"]
+        let noise = ["在线观看", "免费观看", "高清", "完整版", "全集", "更新至", "手机版",
+                     "- ", " -", "--", "|", "土豪资源", "资源"]
         for item in noise { text = text.replacingOccurrences(of: item, with: " ") }
         if let regex = try? NSRegularExpression(pattern: "第\\s*\\d{1,4}\\s*[集话話].*$") {
             text = regex.stringByReplacingMatches(in: text,
@@ -149,10 +234,30 @@ enum FollowScout {
         return cleaned.isEmpty ? raw : cleaned
     }
 
-    private static func absolute(_ raw: String, base: URL) -> String? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    // MARK: - 工具
+
+    private static func stripTags(_ html: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "<[^>]+>", options: [.dotMatchesLineSeparators]) else {
+            return html
+        }
+        let plain = regex.stringByReplacingMatches(in: html,
+                                                   range: NSRange(html.startIndex..<html.endIndex, in: html),
+                                                   withTemplate: "")
+        return plain.replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&#160;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isBlocked(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        return blockedHosts.contains { lower.contains($0) }
+    }
+
+    private static func absoluteURL(_ raw: String, base: URL) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\/", with: "/")
-        if text.hasPrefix("//") { return (base.scheme ?? "https") + ":" + text }
+        if text.hasPrefix("//") { text = (base.scheme ?? "https") + ":" + text }
         return URL(string: text, relativeTo: base)?.absoluteString
     }
 }

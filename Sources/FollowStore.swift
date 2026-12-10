@@ -64,8 +64,13 @@ final class FollowStore: ObservableObject {
         persist()
     }
 
-    /// 应用一次检查结果
-    func apply(latest: Int, url: String?, id: UUID) {
+    /// 应用一次检查结果（map 为整页"集号→地址"表，用于精确定位与下载）
+    func apply(latest: Int, url: String?, map: [Int: String] = [:], id: UUID) {
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            for (episode, link) in map {
+                items[index].knownEpisodes[episode] = link
+            }
+        }
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastCheckedAt = Date()
         items[index].failureCount = 0
