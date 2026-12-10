@@ -10,11 +10,19 @@ enum FollowScout {
         var episodeMap: [Int: String] = [:]
     }
 
+    enum Failure: String {
+        case challenged = "Cloudflare 验证"
+        case rejected = "站点拒绝（403/401）"
+        case network = "网络异常"
+        case parseEmpty = "页面解析为空"
+    }
+
     struct Check {
         var latest: Int
         var url: String?
         var ok: Bool
         var episodeMap: [Int: String] = [:]
+        var failure: Failure?
     }
 
     /// 第三方解析/跳转域名（不是真实媒体地址）
@@ -24,20 +32,48 @@ enum FollowScout {
 
     // MARK: - 抓取
 
-    static func fetchHTML(_ url: URL) async -> String? {
+    struct FetchOutcome {
+        var html: String?
+        var challenged = false
+        var rejected = false
+    }
+
+    static func fetch(_ url: URL,
+                      cookies: [String: String]? = nil,
+                      userAgent: String? = nil) async -> FetchOutcome {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         for (key, value) in RequestSettings.headers(for: url) {
             request.setValue(value, forHTTPHeaderField: key)
         }
+        if let userAgent, !userAgent.isEmpty {
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        if let cookies, !cookies.isEmpty {
+            let header = cookies.map { $0.key + "=" + $0.value }.joined(separator: "; ")
+            request.setValue(header, forHTTPHeaderField: "Cookie")
+        }
         request.setValue("text/html,application/json;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            return decode(data)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let http = response as? HTTPURLResponse
+            let mitigated = (http?.value(forHTTPHeaderField: "Cf-Mitigated") ?? "").lowercased()
+            if mitigated == "challenge" {
+                return FetchOutcome(html: nil, challenged: true, rejected: false)
+            }
+            if let code = http?.statusCode, code == 401 || code == 403 {
+                return FetchOutcome(html: nil, challenged: false, rejected: true)
+            }
+            return FetchOutcome(html: decode(data), challenged: false, rejected: false)
         } catch {
             DiagnosticsLog.write("[追更] 抓取失败：" + error.localizedDescription)
-            return nil
+            return FetchOutcome(html: nil, challenged: false, rejected: false)
         }
+    }
+
+    static func fetchHTML(_ url: URL) async -> String? {
+        await fetch(url).html
     }
 
     private static func decode(_ data: Data) -> String? {
@@ -81,15 +117,38 @@ enum FollowScout {
 
     static func check(_ item: FollowItem) async -> Check {
         guard let url = URL(string: item.pageURL) else {
-            return Check(latest: item.latestEpisode, url: nil, ok: false)
+            return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .network)
         }
-        guard let text = await fetchHTML(url) else {
-            return Check(latest: item.latestEpisode, url: nil, ok: false)
+
+        // 1) 快速通道：URLSession + 缓存 Cookie/UA
+        let quick = await fetch(url, cookies: item.cookies, userAgent: item.userAgent)
+        var text = quick.html
+        var failure: Failure? = nil
+        if text == nil {
+            failure = quick.challenged ? .challenged : (quick.rejected ? .rejected : .network)
         }
-        let map = episodeLinks(in: text, base: url)
-        let numbers = map.isEmpty ? episodeNumbers(in: text) : Array(map.keys)
+
+        // 2) 兜底：前台用隐藏 WKWebView 加载（可通过 Cloudflare 挑战）
+        if text == nil {
+            let active = await MainActor.run { UIApplication.shared.applicationState == .active }
+            if active {
+                if let html = await FollowWebLoader.shared.html(from: url), !html.isEmpty {
+                    text = html
+                    failure = nil
+                    DiagnosticsLog.write("[追更] URLSession 失败（" + (failure?.rawValue ?? "-")
+                                         + "），已改用浏览器内加载成功")
+                }
+            }
+        }
+
+        guard let html = text else {
+            return Check(latest: item.latestEpisode, url: nil, ok: false, failure: failure ?? .network)
+        }
+
+        let map = episodeLinks(in: html, base: url)
+        let numbers = map.isEmpty ? episodeNumbers(in: html) : Array(map.keys)
         guard let latest = numbers.max() else {
-            return Check(latest: item.latestEpisode, url: nil, ok: false)
+            return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .parseEmpty)
         }
         let episodeURL = map[latest] ?? firstM3U8(in: text, base: url) ?? item.latestEpisodeURL
         return Check(latest: max(latest, item.latestEpisode),
