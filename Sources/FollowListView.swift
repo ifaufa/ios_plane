@@ -50,7 +50,7 @@ struct FollowListView: View {
     @ViewBuilder
     private func row(_ item: FollowItem) -> some View {
         let ownedMax = FollowScheduler.shared.maxOwnedEpisode(seriesTitle: item.seriesTitle)
-        let pending = item.pendingNew
+        let available = FollowScheduler.shared.availableEpisodes(for: item)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -92,22 +92,33 @@ struct FollowListView: View {
             .font(.caption2)
             .foregroundStyle(.secondary)
 
-            if !pending.isEmpty {
+            if available.isEmpty {
+                if ownedMax > 0 {
+                    Text("库内已拥有至 第\(ownedMax)集")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
                 HStack(spacing: 8) {
-                    ForEach(pending.prefix(3), id: \.self) { episode in
-                        Button("第\(episode)集") {
-                            download(item, episode: episode)
+                    ForEach(available.prefix(5), id: \.episode) { row in
+                        Button(row.episode == available.last?.episode ? "第\(row.episode)集（最新）" : "第\(row.episode)集") {
+                            download(item, episode: row.episode)
                         }
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
-                        .disabled(item.knownEpisodes[episode] == nil)
+                        .disabled(row.url == nil)
                     }
-                    if pending.count > 3 {
-                        Text("+\(pending.count - 3)")
+                    if available.count > 5 {
+                        Text("另有 \(available.count - 5) 集")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                }
+                if available.contains(where: { $0.url == nil }) {
+                    Text("灰显为地址缺失，可在「补下缺失集」里查看")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -118,12 +129,8 @@ struct FollowListView: View {
             }
 
             HStack(spacing: 10) {
-                Button("第\(item.latestEpisode)集（最新）") { download(item, episode: item.latestEpisode) }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .disabled(item.knownEpisodes[item.latestEpisode] == nil)
                 Button("补下缺失集") { missingTarget = item }
-                    .font(.caption)
+                    .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
                 if item.hasUnread {
                     Button("标记已读") { store.markRead(id: item.id) }
@@ -185,19 +192,20 @@ struct MissingEpisodesSheet: View {
     @State private var selected: Set<Int> = []
     @State private var loaded = false
 
-    private var list: [(episode: Int, url: String?)] {
-        FollowScheduler.shared.missingEpisodes(for: item)
+    private var list: [(episode: Int, url: String?, owned: Bool)] {
+        FollowScheduler.shared.episodeRows(for: item)
     }
 
     var body: some View {
         NavigationStack {
             List {
                 if list.isEmpty {
-                    Text("没有缺失的集（库内已拥有，或页面未提供地址）")
+                    Text("页面未提供任何集地址")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 ForEach(list, id: \.episode) { row in
+                    let usable = !row.owned && row.url != nil
                     HStack {
                         Toggle(isOn: Binding(
                             get: { selected.contains(row.episode) },
@@ -206,20 +214,29 @@ struct MissingEpisodesSheet: View {
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("第 \(row.episode) 集")
+                                HStack(spacing: 6) {
+                                    Text("第 \(row.episode) 集")
+                                    if row.owned {
+                                        Text("库内已有")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if row.url == nil {
+                                        Text("地址缺失")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
                                 if let url = row.url {
                                     Text(url)
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(row.owned ? .secondary : .secondary)
                                         .lineLimit(1)
-                                } else {
-                                    Text("地址缺失，无法下载")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
                                 }
                             }
+                            .foregroundStyle(row.owned ? .secondary : .primary)
                         }
-                        .disabled(row.url == nil)
+                        .disabled(!usable)
                     }
                 }
             }
@@ -235,7 +252,7 @@ struct MissingEpisodesSheet: View {
                 }
                 ToolbarItem(placement: .bottomBar) {
                     Button("全选可下载") {
-                        selected = Set(list.filter { $0.url != nil }.map { $0.episode })
+                        selected = Set(list.filter { !$0.owned && $0.url != nil }.map { $0.episode })
                     }
                 }
             }
@@ -244,7 +261,7 @@ struct MissingEpisodesSheet: View {
         .onAppear {
             if !loaded {
                 loaded = true
-                selected = Set(list.filter { $0.url != nil }.map { $0.episode })
+                selected = Set(list.filter { !$0.owned && $0.url != nil }.map { $0.episode })
             }
         }
     }

@@ -132,14 +132,22 @@ final class FollowScheduler {
         ownedEpisodes(seriesTitle: seriesTitle).max() ?? 0
     }
 
-    /// 逐集检查"缺失但仍可下载"的集（页面有地址、库内没有）
-    func missingEpisodes(for item: FollowItem) -> [(episode: Int, url: String?)] {
+    /// 列表用：库内最大集号 + 1 … 页面最新集
+    func availableEpisodes(for item: FollowItem) -> [(episode: Int, url: String?)] {
+        let ownedMax = maxOwnedEpisode(seriesTitle: item.seriesTitle)
+        let latest = max(item.latestEpisode, item.seenEdge)
+        guard latest > ownedMax else { return [] }
+        return (ownedMax + 1...latest).map { ($0, item.knownEpisodes[$0]) }
+    }
+
+    /// 补下缺失集用：1 … 页面最新集 逐集状态
+    func episodeRows(for item: FollowItem) -> [(episode: Int, url: String?, owned: Bool)] {
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)
         let latest = max(item.latestEpisode, item.seenEdge)
         return item.knownEpisodes.keys
-            .filter { $0 <= latest && !owned.contains($0) }
+            .filter { $0 <= latest }
             .sorted()
-            .map { ($0, item.knownEpisodes[$0]) }
+            .map { ($0, item.knownEpisodes[$0], owned.contains($0)) }
     }
 
     private func normalize(_ text: String) -> String {
