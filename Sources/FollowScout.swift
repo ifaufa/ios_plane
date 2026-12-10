@@ -127,15 +127,23 @@ enum FollowScout {
         let quick = await fetch(url, cookies: item.cookies, userAgent: item.userAgent)
         var text = quick.html
         var failure: Failure? = nil
+        if let html = text, looksLikeChallenge(html) {
+            // 200 也可能是 Cloudflare 中间页：当作"被挑战"处理，走兜底
+            DiagnosticsLog.write("[追更] URLSession 返回疑似挑战页，改走浏览器内加载")
+            text = nil
+            failure = .challenged
+        }
         if text == nil {
-            failure = quick.challenged ? .challenged : (quick.rejected ? .rejected : .network)
+            failure = quick.challenged ? .challenged : (quick.rejected ? .rejected : (failure ?? .network))
         }
 
         // 2) 兜底：前台用隐藏 WKWebView 加载（可通过 Cloudflare 挑战）
         if text == nil {
             let active = await MainActor.run { UIApplication.shared.applicationState == .active }
             if active {
-                if let html = await FollowWebLoader.shared.html(from: url), !html.isEmpty {
+                if let html = await FollowWebLoader.shared.html(from: url,
+                                                               userAgent: item.userAgent),
+                   !html.isEmpty {
                     text = html
                     failure = nil
                     DiagnosticsLog.write("[追更] URLSession 失败（" + (failure?.rawValue ?? "-")
@@ -158,6 +166,18 @@ enum FollowScout {
                      url: episodeURL,
                      ok: true,
                      episodeMap: map)
+    }
+
+    /// 200 状态下的 Cloudflare/验证中间页特征
+    static func looksLikeChallenge(_ html: String) -> Bool {
+        let head = String(html.prefix(4000)).lowercased()
+        let markers = ["just a moment", "cf-browser-verification", "challenge-platform",
+                       "cf_chl_opt", "enable javascript and cookies",
+                       "checking your browser", "attention required"]
+        if markers.contains(where: { head.contains($0) }) { return true }
+        // 极短且无 m3u8 的页面，多半是中间页/空壳
+        if html.count < 1200, !html.lowercased().contains(".m3u8") { return true }
+        return false
     }
 
     // MARK: - 锚点配对（核心）
