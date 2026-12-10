@@ -151,8 +151,12 @@ enum FollowScout {
                    !html.isEmpty {
                     text = html
                     failure = nil
-                    fallbackCookies = FollowWebLoader.shared.lastCookies
-                    fallbackUA = FollowWebLoader.shared.lastUserAgent
+                    let captured = await MainActor.run {
+                        (cookies: FollowWebLoader.shared.lastCookies,
+                         ua: FollowWebLoader.shared.lastUserAgent)
+                    }
+                    fallbackCookies = captured.cookies
+                    fallbackUA = captured.ua
                     DiagnosticsLog.write("[追更] 已改用浏览器内加载成功，凭证回写 "
                                          + String(fallbackCookies.count) + " 个 Cookie")
                 } else {
