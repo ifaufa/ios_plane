@@ -84,7 +84,8 @@ struct FollowListView: View {
                     Text("· " + Self.relative(last))
                 }
                 if item.failureCount > 0 {
-                    Text("· 失败 \(item.failureCount) 次")
+                    Text("· 失败 \(item.failureCount) 次"
+                         + (item.lastFailureReason.map { "（\($0)）" } ?? ""))
                         .foregroundStyle(.orange)
                 }
                 Spacer()
@@ -348,6 +349,8 @@ struct FollowConfirmSheet: View {
         item.knownEpisodes = scout.episodeMap
         if let mapped = scout.episodeMap[number] { item.latestEpisodeURL = mapped }
         item.lastSeenEpisode = number
+        item.cookies = scout.cookies
+        item.userAgent = scout.userAgent
         item.lastCheckedAt = Date()
         _ = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()

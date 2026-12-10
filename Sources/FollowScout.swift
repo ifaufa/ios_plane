@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 页面抓取与集号/地址识别
 enum FollowScout {
@@ -8,6 +9,8 @@ enum FollowScout {
         var latestURL: String?
         var pageURL: URL
         var episodeMap: [Int: String] = [:]
+        var cookies: [String: String]?
+        var userAgent: String?
     }
 
     enum Failure: String {

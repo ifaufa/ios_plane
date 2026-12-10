@@ -60,9 +60,14 @@ final class FollowScheduler {
     private func checkOne(_ item: FollowItem) async {
         let result = await FollowScout.check(item)
         guard result.ok else {
-            FollowStore.shared.markFailure(id: item.id)
+            let reason = result.failure?.rawValue
+            FollowStore.shared.markFailure(id: item.id, reason: reason)
+            if let reason {
+                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》检查失败：" + reason)
+            }
             return
         }
+        FollowStore.shared.update(id: item.id) { $0.lastFailureReason = nil }
 
         let pageLatest = result.latest
         let seen = item.seenEdge

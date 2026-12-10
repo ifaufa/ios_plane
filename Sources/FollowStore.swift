@@ -21,6 +21,12 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var pendingNewEpisodes: [Int]?
     /// 同集号但地址发生变化的集
     var urlChangedEpisodes: [Int]?
+    /// 添加订阅时从浏览器导出的 Cookie（用于通过 Cloudflare 等校验）
+    var cookies: [String: String]?
+    /// 添加订阅时的 User-Agent（与 Cookie 配套）
+    var userAgent: String?
+    /// 最近一次失败原因
+    var lastFailureReason: String?
 
     var seenEdge: Int { lastSeenEpisode ?? latestEpisode }
     var pendingNew: [Int] { pendingNewEpisodes ?? [] }
@@ -129,10 +135,11 @@ final class FollowStore: ObservableObject {
         persist()
     }
 
-    func markFailure(id: UUID) {
+    func markFailure(id: UUID, reason: String? = nil) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastCheckedAt = Date()
         items[index].failureCount += 1
+        if let reason { items[index].lastFailureReason = reason }
         persist()
         if items[index].failureCount == 3 {
             DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》连续失败 3 次，已降频")

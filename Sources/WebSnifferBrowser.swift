@@ -1090,7 +1090,26 @@ struct WebSnifferBrowser: View {
         if let value = try? await model.webView.evaluateJavaScript("document.documentElement.outerHTML") as? String {
             html = value
         }
-        if let scout = await FollowScout.scout(pageURL: url, html: html) {
+        // 记录 UA 与该域 Cookie（用于后续自动检查通过 Cloudflare 等校验）
+        var ua = ""
+        if let value = try? await model.webView.evaluateJavaScript("navigator.userAgent") as? String {
+            ua = value
+        }
+        var jar: [String: String] = [:]
+        let cookieStore = model.webView.configuration.websiteDataStore.httpCookieStore
+        let allCookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            cookieStore.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+        let host = url.host ?? ""
+        for cookie in allCookies where host.contains(cookie.domain.replacingOccurrences(of: ".", with: "")) {
+            jar[cookie.name] = cookie.value
+        }
+
+        if var scout = await FollowScout.scout(pageURL: url, html: html) {
+            scout.userAgent = ua.isEmpty ? nil : ua
+            scout.cookies = jar.isEmpty ? nil : jar
             sheetRoute = .follow(scout)
         } else {
             let fallback = FollowScout.Scout(seriesTitle: url.host ?? "未命名剧集",
