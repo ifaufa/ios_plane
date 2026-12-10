@@ -100,6 +100,26 @@ enum FollowScout {
 
     // MARK: - 锚点配对（核心）
 
+    /// MacCMS 风格「第N集$地址」配对（可出现在文本、input value、JS 里）
+    static func labeledPairs(in html: String, base: URL) -> [Int: String] {
+        var result: [Int: String] = [:]
+        let pattern = "第\\s*(\\d{1,4})\\s*[集话話]\\s*\\$?\\s*(https?://[^\"'\\s<>\\\\]+)"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return result }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 2,
+                  let epRange = Range(match.range(at: 1), in: html),
+                  let urlRange = Range(match.range(at: 2), in: html),
+                  let episode = Int(html[epRange]), episode > 0 else { continue }
+            let raw = String(html[urlRange]).replacingOccurrences(of: "&amp;", with: "&")
+            guard let absolute = absoluteURL(raw, base: base),
+                  absolute.lowercased().contains(".m3u8"),
+                  !isBlocked(absolute) else { continue }
+            if result[episode] == nil { result[episode] = absolute }
+        }
+        return result
+    }
+
     /// 解析 <a href="*.m3u8">内文本（第N集） → {集号: 地址}
     static func episodeLinks(in html: String, base: URL) -> [Int: String] {
         var result: [Int: String] = [:]
@@ -120,6 +140,11 @@ enum FollowScout {
             let inner = stripTags(String(html[innerRange]))
             guard let episode = episodeNumber(fromLabel: inner), episode > 0 else { continue }
             if result[episode] == nil { result[episode] = absolute }
+        }
+
+        // MacCMS「第N集$地址」补充（含 input value / JS 字符串里的地址）
+        for (episode, url) in labeledPairs(in: html, base: base) where result[episode] == nil {
+            result[episode] = url
         }
         return result
     }
