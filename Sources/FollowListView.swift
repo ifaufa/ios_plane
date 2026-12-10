@@ -118,7 +118,7 @@ struct FollowListView: View {
             }
 
             HStack(spacing: 10) {
-                Button("这一集（最新）") { download(item, episode: item.latestEpisode) }
+                Button("第\(item.latestEpisode)集（最新）") { download(item, episode: item.latestEpisode) }
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
                     .disabled(item.knownEpisodes[item.latestEpisode] == nil)
