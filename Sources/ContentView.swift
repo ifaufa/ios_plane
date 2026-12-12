@@ -1884,7 +1884,7 @@ private struct SeriesTimingEditor: View {
                 Stepper(value: Binding(
                     get: { timing.introLength },
                     set: { prefs.setIntroLength(max(0, min($0, 7200)), forKey: key) }
-                ), in: 0...7200, step: 5) {
+                ), in: 0...7200, step: 1) {
                     HStack {
                         Text("片头时长")
                         Spacer()
@@ -1899,14 +1899,14 @@ private struct SeriesTimingEditor: View {
             } header: {
                 Text("片头")
             } footer: {
-                Text("打开该系列任意一集（含手动点开）时，从这个时长位置开始播放；有续播位置时以续播位置优先。每次 ±5 秒。")
+                Text("打开该系列任意一集（含手动点开）时，从这个时长位置开始播放；有续播位置时以续播位置优先。每次 ±1 秒。")
             }
 
             Section {
                 Stepper(value: Binding(
                     get: { timing.outroLength },
                     set: { prefs.setOutroLength(max(0, min($0, 7200)), forKey: key) }
-                ), in: 0...7200, step: 5) {
+                ), in: 0...7200, step: 1) {
                     HStack {
                         Text("片尾时长")
                         Spacer()
