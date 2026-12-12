@@ -567,12 +567,18 @@ struct FollowConfirmSheet: View {
         item.cookies = scout.cookies
         item.userAgent = scout.userAgent
         item.coverURL = posterURL
+        // 先在"列表页封面暂存池"里找（blob 封面只能这样拿）
+        if let pooled = FollowCoverPool.shared.take(title: item.seriesTitle,
+                                                    pageURL: scout.pageURL.absoluteString,
+                                                    id: item.id) {
+            item.coverFile = pooled
+        }
         item.lastCheckedAt = Date()
         let added = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()
 
-        // 后台下载封面（不阻塞添加）
-        if let poster = posterURL {
+        // 后台下载封面（不阻塞添加；已有暂存池封面则不覆盖）
+        if let poster = posterURL, item.coverFile == nil {
             let id = item.id
             let referer = scout.pageURL.absoluteString
             Task {

@@ -1093,6 +1093,62 @@ struct WebSnifferBrowser: View {
         self.backfillEpisode = backfillEpisode
     }
 
+    /// 抓取当前页（多剧列表）里所有 blob 封面 → 存暂存池
+    private func capturePageCovers() async {
+        guard let view = model.tabs.activeWebView else {
+            toast = "请先打开多剧列表页"
+            return
+        }
+        let js = """
+        const out = [];
+        const imgs = Array.from(document.querySelectorAll('img'))
+          .filter(i => (i.currentSrc || i.src || '').startsWith('blob:') && i.naturalWidth >= 120);
+        for (const img of imgs.slice(0, 12)) {
+          let node = img, title = '', href = '';
+          for (let step = 0; step < 6 && node; step++) {
+            node = node.parentElement;
+            if (!node) break;
+            const a = node.querySelector('a[href]');
+            if (a) { href = a.getAttribute('href') || ''; title = (a.getAttribute('title') || a.textContent || '').trim(); }
+            if (href || title) break;
+          }
+          if (!title) { title = img.getAttribute('alt') || ''; }
+          let data = '';
+          try {
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth; c.height = img.naturalHeight;
+            c.getContext('2d').drawImage(img, 0, 0);
+            data = c.toDataURL('image/jpeg', 0.85);
+          } catch (e) { data = ''; }
+          if (data) { out.push({ title: title, href: href, data: data }); }
+        }
+        return JSON.stringify(out);
+        """
+        let result: Any? = try? await view.callAsyncJavaScript(js,
+                                                              arguments: [:],
+                                                              in: nil,
+                                                              contentWorld: .page)
+        guard let text = result as? String,
+              let data = text.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            toast = "未找到可抓取的 blob 封面"
+            return
+        }
+        var saved = 0
+        for row in array {
+            let title = row["title"] as? String ?? ""
+            let href = row["href"] as? String ?? ""
+            let dataURL = row["data"] as? String ?? ""
+            if FollowCoverPool.shared.add(title: title, href: href, dataURL: dataURL) { saved += 1 }
+        }
+        if saved > 0 {
+            toast = "已抓取 \(saved) 张封面，添加追更时会自动使用"
+            DiagnosticsLog.write("[封面池] 本页抓取 \(saved) 张")
+        } else {
+            toast = "未抓到封面（该页可能不是列表页）"
+        }
+    }
+
     /// 打开指定地址（全新会话 + 挂载后加载 + 一次重试），必要时抓取封面
     private func openInitialURL() async {
         guard let url = initialURL else { return }
@@ -1223,6 +1279,11 @@ struct WebSnifferBrowser: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        Task { await capturePageCovers() }
+                    } label: {
+                        Image(systemName: "photo.stack")
+                    }
                     Button {
                         Task { await prepareFollow() }
                     } label: {
