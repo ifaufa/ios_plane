@@ -19,6 +19,12 @@ enum FollowCoverStore {
     }
 
     @discardableResult
+    static func save(data: Data, id: UUID) -> String? {
+        guard let image = UIImage(data: data) else { return nil }
+        return save(image: image, id: id)
+    }
+
+    @discardableResult
     static func save(image: UIImage, id: UUID) -> String? {
         guard let data = downscale(image) else { return nil }
         let name = id.uuidString + ".jpg"
@@ -72,6 +78,11 @@ enum FollowCoverStore {
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
                 DiagnosticsLog.write("[追更] 封面下载失败（" + String(http.statusCode) + "）"
                                      + " referer=" + (request.value(forHTTPHeaderField: "Referer") ?? "-"))
+                return nil
+            }
+            if data.count < 512 {
+                DiagnosticsLog.write("[追更] 封面下载失败：CDN 返回空包（200/"
+                                     + String(data.count) + " 字节，需浏览器上下文）")
                 return nil
             }
             guard let image = UIImage(data: data) else {

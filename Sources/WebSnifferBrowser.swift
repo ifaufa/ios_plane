@@ -1093,6 +1093,62 @@ struct WebSnifferBrowser: View {
         self.backfillEpisode = backfillEpisode
     }
 
+    /// 打开指定地址（全新会话 + 挂载后加载 + 一次重试），必要时抓取封面
+    private func openInitialURL() async {
+        guard let url = initialURL else { return }
+        address = url.absoluteString
+        guard model.tabs.openSingle(url: url) else {
+            DiagnosticsLog.write("[浏览] 打开失败：页签已达上限")
+            return
+        }
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        var current = model.webView.url?.absoluteString ?? ""
+        if current.isEmpty || current.contains("about:blank") {
+            DiagnosticsLog.write("[浏览] 首次未跳转，重试加载 " + url.absoluteString)
+            model.load(url)
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            current = model.webView.url?.absoluteString ?? ""
+        }
+        DiagnosticsLog.write("[浏览] 打开指定地址 " + url.absoluteString + " → "
+                             + (current.isEmpty ? "nil" : current))
+        if let id = backfillItemID {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            await captureCoverIfNeeded(itemID: id)
+        }
+    }
+
+    /// 在页面上下文里 fetch 封面并回传 base64（用于 CDN 拒绝普通请求的站点）
+    private func captureCoverIfNeeded(itemID: UUID) async {
+        guard let item = FollowStore.shared.items.first(where: { $0.id == itemID }),
+              item.coverFile == nil else { return }
+        guard let view = model.tabs.activeWebView else { return }
+        let js = """
+        const pick = () => document.querySelector('meta[property="og:image"]')?.content
+          || document.querySelector('img[src*="/upload"], img[src*="cover"], img[src*="poster"]')?.src
+          || '';
+        const src = pick();
+        if (!src) return '';
+        const r = await fetch(src, { credentials: 'include' });
+        const b = await r.blob();
+        return await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(b); });
+        """
+        let result: Any? = try? await view.callAsyncJavaScript(js,
+                                                              arguments: [:],
+                                                              in: nil,
+                                                              contentWorld: .page)
+        guard let text = result as? String,
+              text.hasPrefix("data:image"),
+              let base64 = text.split(separator: ",").last,
+              let data = Data(base64Encoded: String(base64)) else {
+            DiagnosticsLog.write("[追更] 浏览器内抓封面失败（未取到图片数据）")
+            return
+        }
+        if let file = FollowCoverStore.save(data: data, id: itemID) {
+            FollowStore.shared.update(id: itemID) { $0.coverFile = file }
+            DiagnosticsLog.write("[追更] 封面已通过浏览器抓取保存")
+        }
+    }
+
     /// 抓取当前页并识别剧集信息，弹出确认面板
     private func prepareFollow() async {
         guard let url = model.webView.url else {
@@ -1218,12 +1274,7 @@ struct WebSnifferBrowser: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
-            .onAppear {
-                if let url = initialURL, model.webView.url == nil {
-                    address = url.absoluteString
-                    model.load(url)
-                }
-            }
+            .task { await openInitialURL() }
             .onChange(of: model.candidates.count) { _ in
                 guard let id = backfillItemID, let episode = backfillEpisode else { return }
                 guard let candidate = model.candidates.last(where: {
