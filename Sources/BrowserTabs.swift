@@ -99,6 +99,22 @@ final class BrowserTabsEngine: ObservableObject {
         return activeWebView
     }
 
+    /// 全新会话：清空现有页签，只新建一个并加载指定地址
+    @discardableResult
+    func openSingle(url: URL) -> Bool {
+        for tab in tabs {
+            if let view = tab.webView {
+                view.stopLoading()
+                view.navigationDelegate = nil
+                view.uiDelegate = nil
+                view.loadHTMLString("<html><body></body></html>", baseURL: nil)
+            }
+        }
+        tabs.removeAll()
+        activeID = nil
+        return newTab(url: url)
+    }
+
     @discardableResult
     func newTab(url: URL?) -> Bool {
         guard tabs.count < maxTabs else {
