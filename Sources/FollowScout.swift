@@ -11,6 +11,7 @@ enum FollowScout {
         var episodeMap: [Int: String] = [:]
         var cookies: [String: String]?
         var userAgent: String?
+        var posterURL: String?
     }
 
     enum Failure: String {
@@ -118,7 +119,8 @@ enum FollowScout {
                      latestEpisode: latest,
                      latestURL: url,
                      pageURL: pageURL,
-                     episodeMap: map)
+                     episodeMap: map,
+                     posterURL: posterURL(in: text, base: pageURL))
     }
 
     static func check(_ item: FollowItem,
@@ -186,6 +188,31 @@ enum FollowScout {
                      episodeMap: map,
                      cookies: fallbackCookies,
                      userAgent: fallbackUA)
+    }
+
+    /// 页面封面：og:image → twitter:image → JSON-LD image → 详情区 <img>
+    static func posterURL(in html: String, base: URL) -> String? {
+        let patterns = [
+            "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            "<meta[^>]+content=[\"'][^\"']+[\"'][^>]+property=[\"']og:image[\"']",
+            "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            "\"image\"\\s*:\\s*\"(https?://[^\"]+)\"",
+            "(?i)<img[^>]+(?:class|id)=[\"'][^\"']*(?:pic|poster|cover|thumb)[^\"']*[\"'][^>]*(?:data-original|data-src|src)=[\"']([^\"']+)[\"']",
+            "(?i)<img[^>]+(?:data-original|data-src|src)=[\"']([^\"']+)[\"'][^>]*(?:class|id)=[\"'][^\"']*(?:pic|poster|cover|thumb)[^\"']*[\"']"
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: html) else { continue }
+            let raw = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
+            guard !raw.lowercased().contains("logo"), !raw.lowercased().contains("icon") else { continue }
+            if let absolute = absoluteURL(raw, base: base) {
+                DiagnosticsLog.write("[追更] 封面识别 " + absolute)
+                return absolute
+            }
+        }
+        return nil
     }
 
     /// 200 状态下的 Cloudflare/验证中间页特征

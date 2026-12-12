@@ -5,6 +5,7 @@ struct FollowListView: View {
     @ObservedObject private var store = FollowStore.shared
     @State private var checking = false
     @State private var missingTarget: FollowItem?
+    @State private var coverTarget: FollowItem?
 
     @ObservedObject private var scheduler = FollowScheduler.shared
 
@@ -56,6 +57,9 @@ struct FollowListView: View {
         .sheet(item: $missingTarget) { item in
             MissingEpisodesSheet(item: item)
         }
+        .sheet(item: $coverTarget) { item in
+            CoverEditSheet(item: item)
+        }
         .task { await FollowScheduler.shared.checkAll(force: false) }
     }
 
@@ -64,7 +68,9 @@ struct FollowListView: View {
         let ownedMax = FollowScheduler.shared.maxOwnedEpisode(seriesTitle: item.seriesTitle)
         let available = FollowScheduler.shared.availableEpisodes(for: item)
 
-        VStack(alignment: .leading, spacing: 6) {
+        HStack(alignment: .top, spacing: 10) {
+            coverView(item)
+            VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(item.seriesTitle)
                     .font(.subheadline.weight(.medium))
@@ -152,6 +158,7 @@ struct FollowListView: View {
                 }
                 Spacer()
             }
+            }
         }
         .padding(.vertical, 4)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -178,6 +185,29 @@ struct FollowListView: View {
                 Label("立即检查", systemImage: "arrow.clockwise")
             }
         }
+    }
+
+    @ViewBuilder
+    private func coverView(_ item: FollowItem) -> some View {
+        Group {
+            if let url = FollowCoverStore.localURL(file: item.coverFile),
+               let image = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.gray.opacity(0.16)
+                    Text(String(item.seriesTitle.prefix(1)))
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 56, height: 84)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .onTapGesture { coverTarget = item }
     }
 
     private func download(_ item: FollowItem, episode: Int) {
@@ -377,9 +407,26 @@ struct FollowConfirmSheet: View {
         item.lastSeenEpisode = number
         item.cookies = scout.cookies
         item.userAgent = scout.userAgent
+        item.coverURL = scout.posterURL
         item.lastCheckedAt = Date()
-        _ = FollowStore.shared.add(item)
+        let added = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()
+
+        // 后台下载封面（不阻塞添加）
+        if let poster = scout.posterURL {
+            let id = item.id
+            let referer = scout.pageURL.absoluteString
+            Task {
+                if let file = await FollowCoverStore.fetchAndStore(url: poster,
+                                                                   referer: referer,
+                                                                   userAgent: scout.userAgent,
+                                                                   cookies: scout.cookies,
+                                                                   id: id) {
+                    FollowStore.shared.update(id: id) { $0.coverFile = file }
+                }
+            }
+        }
+        _ = added
         dismiss()
     }
 }

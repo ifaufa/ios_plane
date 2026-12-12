@@ -156,6 +156,23 @@ final class FollowScheduler: ObservableObject {
             }
         }
 
+        // 封面缺失时顺手补一次
+        if item.coverFile == nil, let poster = item.coverURL {
+            let id = item.id
+            let referer = item.pageURL
+            let ua = item.userAgent
+            let cookies = item.cookies
+            Task {
+                if let file = await FollowCoverStore.fetchAndStore(url: poster,
+                                                                   referer: referer,
+                                                                   userAgent: ua,
+                                                                   cookies: cookies,
+                                                                   id: id) {
+                    FollowStore.shared.update(id: id) { $0.coverFile = file }
+                }
+            }
+        }
+
         let pageLatest = result.latest
         let seen = item.seenEdge
         let newRange = pageLatest > seen ? Array((seen + 1)...pageLatest) : []

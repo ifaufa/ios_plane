@@ -31,6 +31,10 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var lastFallbackAt: Date?
     /// 本轮因名额不足而未做兜底，等待下一轮
     var pendingFallback: Bool?
+    /// 封面远程地址（失败可重试）
+    var coverURL: String?
+    /// 封面本地文件名（Documents/FollowCovers）
+    var coverFile: String?
 
     var seenEdge: Int { lastSeenEpisode ?? latestEpisode }
     var pendingNew: [Int] { pendingNewEpisodes ?? [] }
@@ -66,6 +70,9 @@ final class FollowStore: ObservableObject {
     }
 
     func remove(id: UUID) {
+        if let item = items.first(where: { $0.id == id }) {
+            FollowCoverStore.remove(file: item.coverFile)
+        }
         items.removeAll { $0.id == id }
         persist()
         DiagnosticsLog.write("[追更] 删除订阅")
