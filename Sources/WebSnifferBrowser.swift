@@ -273,6 +273,7 @@ final class BrowserModel: NSObject, ObservableObject {
                                               injectionTime: .atDocumentEnd,
                                               forMainFrameOnly: true))
         controller.add(self, name: "sniff")
+        controller.add(self, name: "followPick")
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -359,6 +360,9 @@ final class BrowserModel: NSObject, ObservableObject {
 
     /// 自动补的 https 失败时，回退用的 http 地址
     var pendingHTTPFallback: URL?
+
+    /// 选剧模式：页面点击卡片后回传（JSON 字符串）
+    var onFollowPick: ((String) -> Void)?
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
@@ -1013,6 +1017,10 @@ extension BrowserModel: WKScriptMessageHandler {
             }
             return
         }
+        if message.name == "followPick", let text = message.body as? String {
+            DispatchQueue.main.async { self.onFollowPick?(text) }
+            return
+        }
         guard message.name == "sniff", let url = message.body as? String else { return }
         DispatchQueue.main.async {
             if Self.isSubtitleURL(url) {
@@ -1078,6 +1086,7 @@ struct WebSnifferBrowser: View {
     @State private var toast: String?
     @State private var showFollowConfirm = false
     @State private var followScout: FollowScout.Scout?
+    @State private var pickMode = false
     @State private var toastTask: Task<Void, Never>?
 
     /// 从追更列表进入时的上下文：用于嗅探回填
@@ -1093,59 +1102,156 @@ struct WebSnifferBrowser: View {
         self.backfillEpisode = backfillEpisode
     }
 
-    /// 抓取当前页（多剧列表）里所有 blob 封面 → 存暂存池
+    static let coverInstallScript = """
+    window.__hgCoverData = function(img) {
+      try {
+        const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
+        if (w < 60 || h < 60) return '';
+        const scale = Math.min(1, 300 / w);
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(w * scale));
+        c.height = Math.max(1, Math.round(h * scale));
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        return c.toDataURL('image/jpeg', 0.8);
+      } catch (e) { return ''; }
+    };
+    window.__hgCards = function() {
+      const out = [];
+      const anchors = Array.from(document.querySelectorAll('a[href]'))
+        .filter(a => /\\/video\\//.test(a.getAttribute('href') || ''));
+      for (const a of anchors) {
+        const img = a.querySelector('img') || (a.parentElement ? a.parentElement.querySelector('img') : null);
+        if (!img) continue;
+        const data = window.__hgCoverData(img);
+        if (!data) continue;
+        out.push({ title: (a.getAttribute('title') || a.textContent || '').trim(), href: a.href, data: data });
+      }
+      return out;
+    };
+    window.__hgCaptureBatch = function(offset, size) {
+      const all = window.__hgCards();
+      return JSON.stringify(all.slice(offset, offset + size));
+    };
+    'ok';
+    """
+
+    static let preScrollScript = """
+    const step = Math.max(200, window.innerHeight);
+    const total = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+    for (let y = 0; y < total; y += step) {
+      window.scrollTo(0, y);
+      await new Promise(r => setTimeout(r, 260));
+    }
+    window.scrollTo(0, 0);
+    return 'ok';
+    """
+
+    /// 抓取当前页（多剧列表）里所有 blob 封面 → 存暂存池（预滚动 + 分批，上限 120）
     private func capturePageCovers() async {
         guard let view = model.tabs.activeWebView else {
             toast = "请先打开多剧列表页"
             return
         }
-        let js = """
-        const out = [];
-        const imgs = Array.from(document.querySelectorAll('img'))
-          .filter(i => (i.currentSrc || i.src || '').startsWith('blob:') && i.naturalWidth >= 120);
-        for (const img of imgs.slice(0, 12)) {
-          let node = img, title = '', href = '';
-          for (let step = 0; step < 6 && node; step++) {
-            node = node.parentElement;
-            if (!node) break;
-            const a = node.querySelector('a[href]');
-            if (a) { href = a.getAttribute('href') || ''; title = (a.getAttribute('title') || a.textContent || '').trim(); }
-            if (href || title) break;
-          }
-          if (!title) { title = img.getAttribute('alt') || ''; }
-          let data = '';
-          try {
-            const c = document.createElement('canvas');
-            c.width = img.naturalWidth; c.height = img.naturalHeight;
-            c.getContext('2d').drawImage(img, 0, 0);
-            data = c.toDataURL('image/jpeg', 0.85);
-          } catch (e) { data = ''; }
-          if (data) { out.push({ title: title, href: href, data: data }); }
-        }
-        return JSON.stringify(out);
-        """
-        let result: Any? = try? await view.callAsyncJavaScript(js,
-                                                              arguments: [:],
-                                                              in: nil,
-                                                              contentWorld: .page)
-        guard let text = result as? String,
-              let data = text.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            toast = "未找到可抓取的 blob 封面"
-            return
-        }
+        _ = try? await view.evaluateJavaScript(Self.coverInstallScript)
+        _ = try? await view.callAsyncJavaScript(Self.preScrollScript,
+                                                 arguments: [:], in: nil, contentWorld: .page)
+
         var saved = 0
-        for row in array {
-            let title = row["title"] as? String ?? ""
-            let href = row["href"] as? String ?? ""
-            let dataURL = row["data"] as? String ?? ""
-            if FollowCoverPool.shared.add(title: title, href: href, dataURL: dataURL) { saved += 1 }
+        var offset = 0
+        let limit = 120
+        let size = 10
+        while offset < limit {
+            let script = "return window.__hgCaptureBatch(" + String(offset) + ", " + String(size) + ");"
+            let result: Any? = try? await view.callAsyncJavaScript(script,
+                                                                  arguments: [:],
+                                                                  in: nil,
+                                                                  contentWorld: .page)
+            guard let text = result as? String,
+                  let data = text.data(using: .utf8),
+                  let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                  !array.isEmpty else { break }
+
+            for row in array {
+                let title = row["title"] as? String ?? ""
+                let href = row["href"] as? String ?? ""
+                let dataURL = row["data"] as? String ?? ""
+                if FollowCoverPool.shared.add(title: title, href: href, dataURL: dataURL) { saved += 1 }
+            }
+            offset += size
+            toast = "抓取中 \(offset) 张…"
+            try? await Task.sleep(nanoseconds: 120_000_000)
         }
+
         if saved > 0 {
             toast = "已抓取 \(saved) 张封面，添加追更时会自动使用"
             DiagnosticsLog.write("[封面池] 本页抓取 \(saved) 张")
         } else {
             toast = "未抓到封面（该页可能不是列表页）"
+        }
+    }
+
+    static let pickScript = """
+    if (!window.__hgPickInstalled) {
+      window.__hgPickInstalled = true;
+      document.addEventListener('click', function(e){
+        if (!window.__hgPickOn) return;
+        const a = (e.target && e.target.closest) ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        const img = a.querySelector('img') || (a.parentElement ? a.parentElement.querySelector('img') : null);
+        const data = (img && window.__hgCoverData) ? window.__hgCoverData(img) : '';
+        e.preventDefault();
+        e.stopPropagation();
+        window.webkit.messageHandlers.followPick.postMessage(JSON.stringify({
+          title: (a.getAttribute('title') || a.textContent || '').trim(),
+          href: a.href,
+          data: data || ''
+        }));
+      }, true);
+    }
+    window.__hgPickOn = %@;
+    'ok';
+    """
+
+    private func togglePickMode() {
+        pickMode.toggle()
+        guard let view = model.tabs.activeWebView else { return }
+        _ = try? view.evaluateJavaScript(Self.coverInstallScript)
+        let script = String(format: Self.pickScript, pickMode ? "true" : "false")
+        _ = try? view.evaluateJavaScript(script)
+        toast = pickMode ? "选剧模式：点击任意剧集卡片即可追更（不跳转）" : "已退出选剧模式"
+        DiagnosticsLog.write("[浏览] 选剧模式 " + (pickMode ? "开启" : "关闭"))
+    }
+
+    private func handleFollowPick(_ text: String) async {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let href = object["href"] as? String,
+              let url = URL(string: href) else { return }
+        let title = (object["title"] as? String) ?? ""
+        let dataURL = (object["data"] as? String) ?? ""
+        if !dataURL.isEmpty {
+            _ = FollowCoverPool.shared.add(title: title, href: href, dataURL: dataURL)
+        }
+
+        var cookies: [String: String] = [:]
+        if let view = model.tabs.activeWebView {
+            let store = view.configuration.websiteDataStore.httpCookieStore
+            let all: [HTTPCookie] = await withCheckedContinuation { continuation in
+                store.getAllCookies { continuation.resume(returning: $0) }
+            }
+            for cookie in all where url.host?.contains(cookie.domain.replacingOccurrences(of: ".", with: "")) == true {
+                cookies[cookie.name] = cookie.value
+            }
+        }
+
+        let outcome = await FollowScout.fetch(url, cookies: cookies, userAgent: nil)
+        if let html = outcome.html, var scout = await FollowScout.scout(pageURL: url, html: html) {
+            scout.cookies = cookies.isEmpty ? nil : cookies
+            sheetRoute = .follow(scout)
+            toast = "已抓取封面，请确认"
+        } else {
+            toast = "已抓封面；该剧集页需在此打开后点 🔔"
+            model.load(url)
         }
     }
 
@@ -1280,6 +1386,11 @@ struct WebSnifferBrowser: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        togglePickMode()
+                    } label: {
+                        Image(systemName: pickMode ? "hand.point.up.left.fill" : "hand.point.up.left")
+                    }
+                    Button {
                         Task { await capturePageCovers() }
                     } label: {
                         Image(systemName: "photo.stack")
@@ -1335,7 +1446,12 @@ struct WebSnifferBrowser: View {
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
             }
-            .task { await openInitialURL() }
+            .task {
+                model.onFollowPick = { text in
+                    Task { await handleFollowPick(text) }
+                }
+                await openInitialURL()
+            }
             .onChange(of: model.candidates.count) { _ in
                 guard let id = backfillItemID, let episode = backfillEpisode else { return }
                 guard let candidate = model.candidates.last(where: {
