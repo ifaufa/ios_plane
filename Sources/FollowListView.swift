@@ -209,6 +209,16 @@ struct MissingEpisodesSheet: View {
         FollowScheduler.shared.episodeRows(for: item)
     }
 
+    /// 可勾选的集（库内没有且地址存在）
+    private var selectableEpisodes: [Int] {
+        list.filter { !$0.owned && $0.url != nil }.map { $0.episode }
+    }
+
+    /// 是否已全选（用于按钮文案切换）
+    private var allSelected: Bool {
+        !selectableEpisodes.isEmpty && selected.count == selectableEpisodes.count
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -259,14 +269,18 @@ struct MissingEpisodesSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button(allSelected ? "取消全选" : "全选可下载") {
+                        if allSelected {
+                            selected.removeAll()
+                        } else {
+                            selected = Set(selectableEpisodes)
+                        }
+                    }
+                    .disabled(selectableEpisodes.isEmpty)
+                    Spacer()
                     Button("下载选中 \(selected.count)") { run() }
                         .disabled(selected.isEmpty)
-                }
-                ToolbarItem(placement: .bottomBar) {
-                    Button("全选可下载") {
-                        selected = Set(list.filter { !$0.owned && $0.url != nil }.map { $0.episode })
-                    }
                 }
             }
         }
@@ -274,7 +288,7 @@ struct MissingEpisodesSheet: View {
         .onAppear {
             if !loaded {
                 loaded = true
-                selected = Set(list.filter { !$0.owned && $0.url != nil }.map { $0.episode })
+                selected.removeAll()      // 默认全不选
             }
         }
     }
