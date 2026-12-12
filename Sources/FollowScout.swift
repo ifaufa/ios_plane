@@ -12,6 +12,8 @@ enum FollowScout {
         var cookies: [String: String]?
         var userAgent: String?
         var posterURL: String?
+        /// 集号 → 剧集页面地址（JSON-LD / data-ep-id 得来）
+        var episodePages: [Int: String] = [:]
     }
 
     enum Failure: String {
@@ -30,6 +32,8 @@ enum FollowScout {
         /// 兜底成功后拿到的 Cookie/UA（用于回写订阅）
         var cookies: [String: String] = [:]
         var userAgent: String?
+        /// 集号 → 剧集页面地址（无直链时可打开浏览器）
+        var episodePages: [Int: String] = [:]
     }
 
     /// 第三方解析/跳转域名（不是真实媒体地址）
@@ -103,31 +107,40 @@ enum FollowScout {
         if source == nil { source = await fetchHTML(pageURL) }
         guard let text = source, !text.isEmpty else { return nil }
 
-        let title = pageTitle(from: text) ?? pageURL.host ?? "未命名剧集"
-        let series = normalizeSeries(title)
+        let structured = structuredData(in: text)
+        let rawTitle = structured?.name ?? pageTitle(from: text) ?? pageURL.host ?? "未命名剧集"
+        let series = normalizeSeries(rawTitle)
         let map = episodeLinks(in: text, base: pageURL)
+        let pages = episodePageLinks(in: text, base: pageURL)
 
         let latest: Int
-        let url: String?
-        if let maxKey = map.keys.max() {
+        if let declared = structured?.episodes, declared > 0 {
+            latest = declared
+        } else if let maxKey = map.keys.max() {
             latest = maxKey
-            url = map[maxKey]
+        } else if let maxPage = pages.keys.max() {
+            latest = maxPage
         } else if let fallback = episodeNumbers(in: text).max() {
             latest = fallback
-            url = firstM3U8(in: text, base: pageURL)
         } else {
             return nil
         }
 
+        let url = map[latest] ?? firstM3U8(in: text, base: pageURL)
+        let cover = structured?.image ?? posterURL(in: text, base: pageURL)
+
         DiagnosticsLog.write("[追更] 识别《" + series + "》最新第 " + String(latest) + " 集"
-                             + " 地址表=" + String(map.count) + " 条"
-                             + (url == nil ? "（未找到地址）" : ""))
+                             + " 直链=" + String(map.count)
+                             + " 集页面=" + String(pages.count)
+                             + (structured?.episodes != nil ? " JSONLD集数=" + String(structured!.episodes!) : "")
+                             + (url == nil ? "（未找到直链）" : ""))
         return Scout(seriesTitle: series,
                      latestEpisode: latest,
                      latestURL: url,
                      pageURL: pageURL,
                      episodeMap: map,
-                     posterURL: posterURL(in: text, base: pageURL))
+                     posterURL: cover,
+                     episodePages: pages)
     }
 
     static func check(_ item: FollowItem,
@@ -184,17 +197,26 @@ enum FollowScout {
         }
 
         let map = episodeLinks(in: html, base: url)
-        let numbers = map.isEmpty ? episodeNumbers(in: html) : Array(map.keys)
+        let pages = episodePageLinks(in: html, base: url)
+        let structured = structuredData(in: html)
+
+        var numbers = map.keys.map { $0 } + pages.keys.map { $0 }
+        if map.isEmpty && pages.isEmpty { numbers += episodeNumbers(in: html) }
+        if let declared = structured?.episodes, declared > 0 { numbers.append(declared) }
         guard let latest = numbers.max() else {
             return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .parseEmpty)
         }
-        let episodeURL = map[latest] ?? firstM3U8(in: html, base: url) ?? item.latestEpisodeURL
+        let episodeURL = map[latest] ?? firstM3U8(in: html, base: url) ?? item.mediaURL(latest)
+        DiagnosticsLog.write("[追更] 解析 最新=" + String(latest)
+                             + " 直链=" + String(map.count) + " 集页面=" + String(pages.count)
+                             + (structured?.episodes != nil ? " JSONLD集数=" + String(structured!.episodes!) : ""))
         return Check(latest: max(latest, item.latestEpisode),
                      url: episodeURL,
                      ok: true,
                      episodeMap: map,
                      cookies: fallbackCookies,
-                     userAgent: fallbackUA)
+                     userAgent: fallbackUA,
+                     episodePages: pages)
     }
 
     private struct CoverCandidate {
@@ -327,6 +349,102 @@ enum FollowScout {
               match.numberOfRanges > 1,
               let sub = Range(match.range(at: 1), in: tag) else { return nil }
         return String(tag[sub])
+    }
+
+    // MARK: - 结构化数据（JSON-LD）
+
+    struct Structured {
+        var name: String?
+        var episodes: Int?
+        var image: String?
+        var url: String?
+    }
+
+    static func structuredData(in html: String) -> Structured? {
+        let pattern = "<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>"
+        guard let regex = try? NSRegularExpression(pattern: pattern,
+                                                   options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 1,
+                  let sub = Range(match.range(at: 1), in: html) else { continue }
+            let raw = String(html[sub])
+            guard let data = raw.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) else { continue }
+            if let found = walkStructured(object) { return found }
+        }
+        return nil
+    }
+
+    private static func walkStructured(_ object: Any) -> Structured? {
+        if let dict = object as? [String: Any] {
+            let type = (dict["@type"] as? String) ?? ""
+            let types: [String] = (dict["@type"] as? [String]) ?? []
+            let isSeries = type.contains("TVSeries") || type.contains("TVShow") || type.contains("Movie")
+                || types.contains(where: { $0.contains("TVSeries") || $0.contains("Movie") })
+            if isSeries {
+                var result = Structured()
+                result.name = dict["name"] as? String
+                if let count = dict["numberOfEpisodes"] as? Int {
+                    result.episodes = count
+                } else if let text = dict["numberOfEpisodes"] as? String {
+                    result.episodes = Int(text)
+                }
+                if let image = dict["image"] as? String {
+                    result.image = image
+                } else if let imageDict = dict["image"] as? [String: Any] {
+                    result.image = imageDict["url"] as? String ?? imageDict["contentUrl"] as? String
+                }
+                result.url = dict["url"] as? String
+                if result.name != nil || result.episodes != nil || result.image != nil {
+                    return result
+                }
+            }
+            for value in dict.values {
+                if let found = walkStructured(value) { return found }
+            }
+        } else if let array = object as? [Any] {
+            for value in array {
+                if let found = walkStructured(value) { return found }
+            }
+        }
+        return nil
+    }
+
+    /// data-ep-id / data-episode 映射：集号 → 剧集页面地址
+    static func episodePageLinks(in html: String, base: URL) -> [Int: String] {
+        var result: [Int: String] = [:]
+        let patterns = [
+            "<a[^>]*data-ep(?:isode)?-?id=[\"'](\\d{1,4})[\"'][^>]*href=[\"']([^\"']+)[\"']",
+            "<a[^>]*href=[\"']([^\"']+)[\"'][^>]*data-ep(?:isode)?-?id=[\"'](\\d{1,4})[\"']"
+        ]
+        for (index, pattern) in patterns.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            let range = NSRange(html.startIndex..<html.endIndex, in: html)
+            for match in regex.matches(in: html, range: range) {
+                guard match.numberOfRanges > 2,
+                      let first = Range(match.range(at: 1), in: html),
+                      let second = Range(match.range(at: 2), in: html) else { continue }
+                let episodeText = String(html[first])
+                let urlText = String(html[second])
+                let episode: Int?
+                let link: String
+                if index == 0 {
+                    episode = Int(episodeText)
+                    link = urlText
+                } else {
+                    episode = Int(urlText)
+                    link = episodeText
+                }
+                guard let ep = episode, ep > 0, ep < 5000 else { continue }
+                if result[ep] == nil, let absolute = absoluteURL(link, base: base) {
+                    result[ep] = absolute
+                }
+            }
+        }
+        return result
     }
 
     /// JS Cookie 校验页（如 ge_js_validator_xxx：写 Cookie 后 reload）

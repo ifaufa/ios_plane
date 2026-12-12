@@ -1080,6 +1080,19 @@ struct WebSnifferBrowser: View {
     @State private var followScout: FollowScout.Scout?
     @State private var toastTask: Task<Void, Never>?
 
+    /// 从追更列表进入时的上下文：用于嗅探回填
+    private let initialURL: URL?
+    private let backfillItemID: UUID?
+    private let backfillEpisode: Int?
+
+    init(initialURL: URL? = nil,
+         backfillItemID: UUID? = nil,
+         backfillEpisode: Int? = nil) {
+        self.initialURL = initialURL
+        self.backfillItemID = backfillItemID
+        self.backfillEpisode = backfillEpisode
+    }
+
     /// 抓取当前页并识别剧集信息，弹出确认面板
     private func prepareFollow() async {
         guard let url = model.webView.url else {
@@ -1204,6 +1217,19 @@ struct WebSnifferBrowser: View {
                 Button("取消", role: .cancel) { pendingClearSource = nil }
             } message: {
                 Text("清空后无法恢复；已加入下载队列的任务不受影响。")
+            }
+            .onAppear {
+                if let url = initialURL, model.webView.url == nil {
+                    address = url.absoluteString
+                    model.load(url)
+                }
+            }
+            .onChange(of: model.candidates.count) { _ in
+                guard let id = backfillItemID, let episode = backfillEpisode else { return }
+                guard let candidate = model.candidates.last(where: {
+                    $0.url.absoluteString.lowercased().contains(".m3u8")
+                }) else { return }
+                FollowStore.shared.setMedia(id: id, episode: episode, url: candidate.url.absoluteString)
             }
             .sheet(item: $sheetRoute) { route in
                 switch route {

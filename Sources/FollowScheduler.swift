@@ -189,6 +189,7 @@ final class FollowScheduler: ObservableObject {
                                  newRange: newRange,
                                  urlChanged: changed,
                                  map: result.episodeMap,
+                                 pageMap: result.episodePages,
                                  id: item.id)
 
         guard item.autoDownload || FeatureFlags.followAutoDownloadEnabled else { return }
@@ -237,20 +238,22 @@ final class FollowScheduler: ObservableObject {
         ownedEpisodes(seriesTitle: seriesTitle).max() ?? 0
     }
 
-    func availableEpisodes(for item: FollowItem) -> [(episode: Int, url: String?)] {
+    func availableEpisodes(for item: FollowItem) -> [(episode: Int, media: String?, page: String?)] {
         let ownedMax = maxOwnedEpisode(seriesTitle: item.seriesTitle)
         let latest = max(item.latestEpisode, item.seenEdge)
         guard latest > ownedMax else { return [] }
-        return (ownedMax + 1...latest).map { ($0, item.knownEpisodes[$0]) }
+        return (ownedMax + 1...latest).map {
+            ($0, item.mediaURL($0), item.pageURL($0))
+        }
     }
 
-    func episodeRows(for item: FollowItem) -> [(episode: Int, url: String?, owned: Bool)] {
+    func episodeRows(for item: FollowItem) -> [(episode: Int, media: String?, page: String?, owned: Bool)] {
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)
         let latest = max(item.latestEpisode, item.seenEdge)
         return item.knownEpisodes.keys
             .filter { $0 <= latest }
             .sorted()
-            .map { ($0, item.knownEpisodes[$0], owned.contains($0)) }
+            .map { ($0, item.mediaURL($0), item.pageURL($0), owned.contains($0)) }
     }
 
     private func normalize(_ text: String) -> String {

@@ -6,6 +6,14 @@ struct FollowListView: View {
     @State private var checking = false
     @State private var missingTarget: FollowItem?
     @State private var coverTarget: FollowItem?
+    @State private var browserContext: BrowserContext?
+
+    struct BrowserContext: Identifiable {
+        let id = UUID()
+        let itemID: UUID
+        let episode: Int
+        let url: URL
+    }
 
     @ObservedObject private var scheduler = FollowScheduler.shared
 
@@ -59,6 +67,11 @@ struct FollowListView: View {
         }
         .sheet(item: $coverTarget) { item in
             CoverEditSheet(item: item)
+        }
+        .sheet(item: $browserContext) { context in
+            WebSnifferBrowser(initialURL: context.url,
+                              backfillItemID: context.itemID,
+                              backfillEpisode: context.episode)
         }
         .task { await FollowScheduler.shared.checkAll(force: false) }
     }
@@ -120,12 +133,19 @@ struct FollowListView: View {
             } else {
                 HStack(spacing: 8) {
                     ForEach(available.prefix(5), id: \.episode) { row in
-                        Button(row.episode == available.last?.episode ? "第\(row.episode)集（最新）" : "第\(row.episode)集") {
-                            download(item, episode: row.episode)
+                        let isLatest = row.episode == available.last?.episode
+                        let suffix = row.media != nil ? (isLatest ? "（最新）" : "")
+                            : (row.page != nil ? " · 浏览器" : "")
+                        Button("第\(row.episode)集\(suffix)") {
+                            if row.media != nil {
+                                download(item, episode: row.episode)
+                            } else if let page = row.page {
+                                openInBrowser(item, episode: row.episode, pageURL: page)
+                            }
                         }
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
-                        .disabled(row.url == nil)
+                        .disabled(row.media == nil && row.page == nil)
                     }
                     if available.count > 5 {
                         Text("另有 \(available.count - 5) 集")
@@ -134,8 +154,8 @@ struct FollowListView: View {
                     }
                     Spacer()
                 }
-                if available.contains(where: { $0.url == nil }) {
-                    Text("灰显为地址缺失，可在「补下缺失集」里查看")
+                if available.contains(where: { $0.media == nil }) {
+                    Text("「· 浏览器」= 该站不提供直链，点击用内置浏览器打开该集（嗅探后可加入下载）")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
@@ -242,11 +262,17 @@ struct FollowListView: View {
     }
 
     private func download(_ item: FollowItem, episode: Int) {
-        guard let text = item.knownEpisodes[episode], let url = URL(string: text) else { return }
+        guard let text = item.mediaURL(episode), let url = URL(string: text) else { return }
         DownloadManager.shared.start(url: url,
                                      title: item.seriesTitle + " 第" + String(episode) + "集")
         store.markEpisodeHandled(id: item.id, episode: episode)
         DiagnosticsLog.write("[追更] 手动下载 第 " + String(episode) + " 集")
+    }
+
+    private func openInBrowser(_ item: FollowItem, episode: Int, pageURL: String) {
+        guard let url = URL(string: pageURL) else { return }
+        browserContext = BrowserContext(itemID: item.id, episode: episode, url: url)
+        DiagnosticsLog.write("[追更] 打开该集页面 第 " + String(episode) + " 集 → " + pageURL)
     }
 
     private static func relative(_ date: Date) -> String {
@@ -265,14 +291,22 @@ struct MissingEpisodesSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<Int> = []
     @State private var loaded = false
+    @State private var browserTarget: BrowserTarget?
 
-    private var list: [(episode: Int, url: String?, owned: Bool)] {
+    struct BrowserTarget: Identifiable {
+        let id = UUID()
+        let item: FollowItem
+        let episode: Int
+        let url: URL
+    }
+
+    private var list: [(episode: Int, media: String?, page: String?, owned: Bool)] {
         FollowScheduler.shared.episodeRows(for: item)
     }
 
-    /// 可勾选的集（库内没有且地址存在）
+    /// 可勾选的集（库内没有且存在直链）
     private var selectableEpisodes: [Int] {
-        list.filter { !$0.owned && $0.url != nil }.map { $0.episode }
+        list.filter { !$0.owned && $0.media != nil }.map { $0.episode }
     }
 
     /// 是否已全选（用于按钮文案切换）
@@ -289,8 +323,29 @@ struct MissingEpisodesSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(list, id: \.episode) { row in
-                    let usable = !row.owned && row.url != nil
-                    HStack {
+                    let canDownload = !row.owned && row.media != nil
+                    let canOpen = !row.owned && row.media == nil && row.page != nil
+                    if canOpen {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("第 \(row.episode) 集")
+                                if let page = row.page {
+                                    Text(page)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Button("打开该集") {
+                                if let page = row.page, let url = URL(string: page) {
+                                    browserTarget = BrowserTarget(item: item, episode: row.episode, url: url)
+                                }
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
                         Toggle(isOn: Binding(
                             get: { selected.contains(row.episode) },
                             set: { value in
@@ -305,22 +360,22 @@ struct MissingEpisodesSheet: View {
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
-                                    if row.url == nil {
+                                    if row.page == nil && row.media == nil {
                                         Text("地址缺失")
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
                                     }
                                 }
-                                if let url = row.url {
-                                    Text(url)
+                                if let media = row.media {
+                                    Text(media)
                                         .font(.caption2)
-                                        .foregroundStyle(row.owned ? .secondary : .secondary)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                             }
                             .foregroundStyle(row.owned ? .secondary : .primary)
                         }
-                        .disabled(!usable)
+                        .disabled(!canDownload)
                     }
                 }
             }
@@ -346,6 +401,11 @@ struct MissingEpisodesSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .sheet(item: $browserTarget) { target in
+            WebSnifferBrowser(initialURL: target.url,
+                              backfillItemID: target.item.id,
+                              backfillEpisode: target.episode)
+        }
         .onAppear {
             if !loaded {
                 loaded = true
@@ -356,7 +416,7 @@ struct MissingEpisodesSheet: View {
 
     private func run() {
         for episode in selected.sorted() {
-            guard let text = item.knownEpisodes[episode], let url = URL(string: text) else { continue }
+            guard let text = item.mediaURL(episode), let url = URL(string: text) else { continue }
             DownloadManager.shared.start(url: url,
                                          title: item.seriesTitle + " 第" + String(episode) + "集")
             store.markEpisodeHandled(id: item.id, episode: episode)
@@ -499,7 +559,9 @@ struct FollowConfirmSheet: View {
                              pageURL: scout.pageURL.absoluteString,
                              latestEpisode: number,
                              latestEpisodeURL: urlText.isEmpty ? nil : urlText)
-        item.knownEpisodes = scout.episodeMap
+        item.knownEpisodes = scout.episodeMap.merging(scout.episodePages) { media, _ in media }
+        item.mediaMap = scout.episodeMap.isEmpty ? nil : scout.episodeMap
+        item.episodePageMap = scout.episodePages.isEmpty ? nil : scout.episodePages
         if let mapped = scout.episodeMap[number] { item.latestEpisodeURL = mapped }
         item.lastSeenEpisode = number
         item.cookies = scout.cookies

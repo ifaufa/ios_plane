@@ -35,6 +35,22 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var coverURL: String?
     /// 封面本地文件名（Documents/FollowCovers）
     var coverFile: String?
+    /// 集号 → m3u8 直链（可下载）
+    var mediaMap: [Int: String]?
+    /// 集号 → 剧集页面地址（无直链时用浏览器打开）
+    var episodePageMap: [Int: String]?
+
+    func mediaURL(_ episode: Int) -> String? {
+        if let value = mediaMap?[episode], !value.isEmpty { return value }
+        if let legacy = knownEpisodes[episode], legacy.lowercased().contains(".m3u8") { return legacy }
+        return nil
+    }
+
+    func pageURL(_ episode: Int) -> String? {
+        if let value = episodePageMap?[episode], !value.isEmpty { return value }
+        if let legacy = knownEpisodes[episode], !legacy.lowercased().contains(".m3u8") { return legacy }
+        return nil
+    }
 
     var seenEdge: Int { lastSeenEpisode ?? latestEpisode }
     var pendingNew: [Int] { pendingNewEpisodes ?? [] }
@@ -92,11 +108,20 @@ final class FollowStore: ObservableObject {
     }
 
     /// 应用一次检查结果：更新页面集号/地址，并按"上次最新集+1…本次最新集"精确记录新增
-    func apply(pageLatest: Int, newRange: [Int], urlChanged: [Int], map: [Int: String], id: UUID) {
+    func apply(pageLatest: Int, newRange: [Int], urlChanged: [Int],
+               map: [Int: String], pageMap: [Int: String] = [:], id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
 
         for (episode, link) in map {
             items[index].knownEpisodes[episode] = link
+            var media = items[index].mediaMap ?? [:]
+            media[episode] = link
+            items[index].mediaMap = media
+        }
+        for (episode, link) in pageMap {
+            var pages = items[index].episodePageMap ?? [:]
+            pages[episode] = link
+            items[index].episodePageMap = pages
         }
         items[index].lastCheckedAt = Date()
         items[index].failureCount = 0
@@ -184,7 +209,39 @@ final class FollowStore: ObservableObject {
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: Self.key),
               let list = try? JSONDecoder().decode([FollowItem].self, from: data) else { return }
-        items = list
+        items = list.map { item in
+            var migrated = item
+            if migrated.mediaMap == nil && migrated.episodePageMap == nil {
+                var media: [Int: String] = [:]
+                var pages: [Int: String] = [:]
+                for (episode, url) in item.knownEpisodes {
+                    if url.lowercased().contains(".m3u8") { media[episode] = url } else { pages[episode] = url }
+                }
+                if !media.isEmpty { migrated.mediaMap = media }
+                if !pages.isEmpty { migrated.episodePageMap = pages }
+            }
+            return migrated
+        }
         FollowNotifier.updateBadge(unreadCount: unreadCount)
+    }
+
+    /// 回填某一集的媒体地址（浏览器嗅探到后调用）
+    func setMedia(id: UUID, episode: Int, url: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var map = items[index].mediaMap ?? [:]
+        map[episode] = url
+        items[index].mediaMap = map
+        items[index].knownEpisodes[episode] = url
+        persist()
+        DiagnosticsLog.write("[追更] 回填媒体地址 第" + String(episode) + "集")
+    }
+
+    func clearMedia(id: UUID, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var map = items[index].mediaMap ?? [:]
+        map.removeValue(forKey: episode)
+        items[index].mediaMap = map
+        items[index].knownEpisodes.removeValue(forKey: episode)
+        persist()
     }
 }
