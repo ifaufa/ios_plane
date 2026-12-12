@@ -190,29 +190,71 @@ enum FollowScout {
                      userAgent: fallbackUA)
     }
 
-    /// 页面封面：og:image → twitter:image → JSON-LD image → 详情区 <img>
+    /// 页面封面：og:image → twitter:image → JSON-LD/JSON 字段 → 任意 img → CSS 背景
     static func posterURL(in html: String, base: URL) -> String? {
-        let patterns = [
-            "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
-            "<meta[^>]+content=[\"'][^\"']+[\"'][^>]+property=[\"']og:image[\"']",
-            "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
-            "\"image\"\\s*:\\s*\"(https?://[^\"]+)\"",
-            "(?i)<img[^>]+(?:class|id)=[\"'][^\"']*(?:pic|poster|cover|thumb)[^\"']*[\"'][^>]*(?:data-original|data-src|src)=[\"']([^\"']+)[\"']",
-            "(?i)<img[^>]+(?:data-original|data-src|src)=[\"']([^\"']+)[\"'][^>]*(?:class|id)=[\"'][^\"']*(?:pic|poster|cover|thumb)[^\"']*[\"']"
+        let candidates = coverCandidates(in: html, base: base)
+        guard !candidates.isEmpty else {
+            DiagnosticsLog.write("[追更] 封面候选 0 个（未识别到）")
+            return nil
+        }
+        // 优先含常见图片目录/尺寸后缀的候选
+        let preferred = ["upload", "vod", "cover", "poster", "thumb", "_300", "_600"]
+        let sorted = candidates.sorted { a, b in
+            score(a.url, preferred: preferred) > score(b.url, preferred: preferred)
+        }
+        let chosen = sorted.first!
+        DiagnosticsLog.write("[追更] 封面候选 " + String(candidates.count) + " 个，采用（"
+                             + chosen.source + "）" + chosen.url)
+        return chosen.url
+    }
+
+    private static func score(_ url: String, preferred: [String]) -> Int {
+        let lower = url.lowercased()
+        return preferred.reduce(0) { $0 + (lower.contains($1) ? 1 : 0) }
+    }
+
+    private static func coverCandidates(in html: String, base: URL) -> [(source: String, url: String)] {
+        var result: [(String, String)] = []
+        let blocked = ["logo", "icon", "avatar", "banner", "advert", "loading",
+                       "placeholder", "spacer", "pixel", "1x1", ".gif"]
+
+        func append(_ raw: String, source: String) {
+            var text = raw.replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "\\/", with: "/")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !text.hasPrefix("data:") else { return }
+            let lower = text.lowercased()
+            guard !blocked.contains(where: { lower.contains($0) }) else { return }
+            guard let absolute = absoluteURL(text, base: base) else { return }
+            if result.contains(where: { $0.1 == absolute }) { return }
+            result.append((source, absolute))
+        }
+
+        let patterns: [(String, String)] = [
+            ("og:image", "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']"),
+            ("og:image", "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:image[\"']"),
+            ("twitter:image", "<meta[^>]+name=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']"),
+            ("json:image", "\"image\"\\s*:\\s*\"([^\"]+)\""),
+            ("json:vod_pic", "\"vod_pic\"\\s*:\\s*\"([^\"]+)\""),
+            ("json:pic", "\"(?:pic|cover|poster)\"\\s*:\\s*\"([^\"]+)\""),
+            ("img:data-original", "(?i)<img[^>]+data-original=[\"']([^\"']+)[\"']"),
+            ("img:data-src", "(?i)<img[^>]+data-src=[\"']([^\"']+)[\"']"),
+            ("img:src", "(?i)<img[^>]+src=[\"']([^\"']+)[\"']"),
+            ("css:background", "(?i)background(?:-image)?\\s*:\\s*url\\(['\"]?([^'\")]+)['\"]?\\)")
         ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
-                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
-                  match.numberOfRanges > 1,
-                  let range = Range(match.range(at: 1), in: html) else { continue }
-            let raw = String(html[range]).replacingOccurrences(of: "&amp;", with: "&")
-            guard !raw.lowercased().contains("logo"), !raw.lowercased().contains("icon") else { continue }
-            if let absolute = absoluteURL(raw, base: base) {
-                DiagnosticsLog.write("[追更] 封面识别 " + absolute)
-                return absolute
+
+        for (source, pattern) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { continue }
+            let range = NSRange(html.startIndex..<html.endIndex, in: html)
+            let matches = regex.matches(in: html, range: range)
+            let limit = (source == "img:src") ? 12 : matches.count
+            for match in matches.prefix(limit) {
+                guard match.numberOfRanges > 1,
+                      let sub = Range(match.range(at: 1), in: html) else { continue }
+                append(String(html[sub]), source: source)
             }
         }
-        return nil
+        return result
     }
 
     /// 200 状态下的 Cloudflare/验证中间页特征

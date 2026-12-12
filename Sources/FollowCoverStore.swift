@@ -51,10 +51,27 @@ enum FollowCoverStore {
             request.setValue(cookies.map { $0.key + "=" + $0.value }.joined(separator: "; "),
                              forHTTPHeaderField: "Cookie")
         }
+        if let name = await attempt(request: request, id: id) { return name }
+
+        // 兜底 1：换站点根 Referer
+        if let url = URL(string: text), let scheme = url.scheme, let host = url.host {
+            var retry = request
+            retry.setValue(scheme + "://" + host + "/", forHTTPHeaderField: "Referer")
+            if let name = await attempt(request: retry, id: id) { return name }
+            // 兜底 2：不带 Referer
+            var last = request
+            last.setValue(nil, forHTTPHeaderField: "Referer")
+            if let name = await attempt(request: last, id: id) { return name }
+        }
+        return nil
+    }
+
+    private static func attempt(request: URLRequest, id: UUID) async -> String? {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                DiagnosticsLog.write("[追更] 封面下载失败（" + String(http.statusCode) + "）")
+                DiagnosticsLog.write("[追更] 封面下载失败（" + String(http.statusCode) + "）"
+                                     + " referer=" + (request.value(forHTTPHeaderField: "Referer") ?? "-"))
                 return nil
             }
             guard let image = UIImage(data: data) else {

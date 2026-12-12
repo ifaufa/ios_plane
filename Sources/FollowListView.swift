@@ -184,6 +184,37 @@ struct FollowListView: View {
             } label: {
                 Label("立即检查", systemImage: "arrow.clockwise")
             }
+            Button {
+                coverTarget = item
+            } label: {
+                Label("手动设置封面", systemImage: "photo")
+            }
+            Button {
+                refetchCover(item)
+            } label: {
+                Label("从页面重新获取封面", systemImage: "arrow.triangle.2.circlepath")
+            }
+        }
+    }
+
+    /// 重新抓一次目录页，找封面并下载
+    private func refetchCover(_ item: FollowItem) {
+        Task {
+            guard let url = URL(string: item.pageURL) else { return }
+            let outcome = await FollowScout.fetch(url, cookies: item.cookies, userAgent: item.userAgent)
+            guard let html = outcome.html,
+                  let poster = FollowScout.posterURL(in: html, base: url) else {
+                DiagnosticsLog.write("[追更] 重新获取封面失败：未识别到图片")
+                return
+            }
+            FollowStore.shared.update(id: item.id) { $0.coverURL = poster }
+            if let file = await FollowCoverStore.fetchAndStore(url: poster,
+                                                               referer: item.pageURL,
+                                                               userAgent: item.userAgent,
+                                                               cookies: item.cookies,
+                                                               id: item.id) {
+                FollowStore.shared.update(id: item.id) { $0.coverFile = file }
+            }
         }
     }
 
@@ -343,17 +374,41 @@ struct FollowConfirmSheet: View {
     @State private var title: String
     @State private var episode: String
     @State private var urlText: String
+    @State private var posterURL: String?
+    @State private var posterDraft = ""
+    @State private var showPosterEdit = false
 
     init(scout: FollowScout.Scout) {
         self.scout = scout
         _title = State(initialValue: scout.seriesTitle)
         _episode = State(initialValue: String(scout.latestEpisode))
         _urlText = State(initialValue: scout.latestURL ?? "")
+        _posterURL = State(initialValue: scout.posterURL)
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    HStack(spacing: 12) {
+                        posterPreview
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(posterURL == nil ? "未识别到封面" : "点击封面可更换")
+                                .font(.caption)
+                                .foregroundStyle(posterURL == nil ? .orange : .secondary)
+                            Text("支持粘贴图片地址；也可稍后在追更列表里更换")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        posterDraft = posterURL ?? ""
+                        showPosterEdit = true
+                    }
+                }
+
                 Section("剧集") {
                     TextField("剧名", text: $title)
                     TextField("最新集号", text: $episode)
@@ -382,6 +437,19 @@ struct FollowConfirmSheet: View {
             }
             .navigationTitle("追更此剧")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("封面图片地址", isPresented: $showPosterEdit) {
+                TextField("https://…", text: $posterDraft)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("使用") {
+                    let text = posterDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    posterURL = text.isEmpty ? nil : text
+                }
+                Button("清空封面", role: .destructive) { posterURL = nil }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("留空或点「清空封面」则使用占位图。")
+            }
             .onAppear {
                 DiagnosticsLog.write("[追更] 面板已呈现 剧名=" + scout.seriesTitle
                                      + " 集号=" + String(scout.latestEpisode)
@@ -396,6 +464,35 @@ struct FollowConfirmSheet: View {
         .presentationDetents([.medium])
     }
 
+    @ViewBuilder
+    private var posterPreview: some View {
+        Group {
+            if let text = posterURL, let url = URL(string: text) {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    default:
+                        ZStack {
+                            Color.gray.opacity(0.16)
+                            Image(systemName: "photo")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else {
+                ZStack {
+                    Color.gray.opacity(0.16)
+                    Image(systemName: "photo.badge.plus")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 56, height: 84)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25), lineWidth: 0.5))
+    }
+
     private func save() {
         let number = Int(episode.trimmingCharacters(in: .whitespaces)) ?? scout.latestEpisode
         var item = FollowItem(seriesTitle: title.trimmingCharacters(in: .whitespaces),
@@ -407,13 +504,13 @@ struct FollowConfirmSheet: View {
         item.lastSeenEpisode = number
         item.cookies = scout.cookies
         item.userAgent = scout.userAgent
-        item.coverURL = scout.posterURL
+        item.coverURL = posterURL
         item.lastCheckedAt = Date()
         let added = FollowStore.shared.add(item)
         FollowNotifier.ensureAuthorization()
 
         // 后台下载封面（不阻塞添加）
-        if let poster = scout.posterURL {
+        if let poster = posterURL {
             let id = item.id
             let referer = scout.pageURL.absoluteString
             Task {
