@@ -305,13 +305,20 @@ final class FollowStore: ObservableObject {
                              + "》已恢复为页面地址模式（清空 " + String(cleared) + " 条直链）")
     }
 
-    /// 列表排序：最近有更新的在最上；其次按上次检查/添加时间
+    /// 列表排序：只把"有更新（NEW）"的提到最前；其余保持添加顺序，不因检查时间重排
     var sortedItems: [FollowItem] {
-        items.sorted { a, b in
-            let aTime = a.lastUpdatedAt ?? a.lastCheckedAt ?? .distantPast
-            let bTime = b.lastUpdatedAt ?? b.lastCheckedAt ?? .distantPast
-            if aTime != bTime { return aTime > bTime }
-            return a.seriesTitle < b.seriesTitle
-        }
+        items.enumerated()
+            .sorted { a, b in
+                let aNew = a.element.hasUnread
+                let bNew = b.element.hasUnread
+                if aNew != bNew { return aNew }
+                if aNew {
+                    let at = a.element.lastUpdatedAt ?? .distantPast
+                    let bt = b.element.lastUpdatedAt ?? .distantPast
+                    if at != bt { return at > bt }
+                }
+                return a.offset < b.offset
+            }
+            .map { $0.element }
     }
 }
