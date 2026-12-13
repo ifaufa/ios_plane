@@ -38,7 +38,7 @@ struct FollowListView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ForEach(store.items) { item in
+            ForEach(store.sortedItems) { item in
                 row(item)
             }
         }
@@ -132,29 +132,21 @@ struct FollowListView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    ForEach(available.prefix(3), id: \.episode) { row in
+                    ForEach(available.prefix(5), id: \.episode) { row in
                         let isLatest = row.episode == available.last?.episode
-                        if row.media != nil {
-                            Button("第\(row.episode)集" + (isLatest ? "（最新）" : "")) {
+                        let label = row.media != nil
+                            ? "第\(row.episode)集" + (isLatest ? "（最新）" : "")
+                            : "第\(row.episode)集 · 浏览器"
+                        Button(label) {
+                            if row.media != nil {
                                 download(item, episode: row.episode)
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .buttonStyle(.bordered)
-                        }
-                        if let page = row.page {
-                            Button(row.media != nil ? "第\(row.episode)集 · 打开"
-                                                    : "第\(row.episode)集 · 浏览器") {
+                            } else if let page = row.page {
                                 openInBrowser(item, episode: row.episode, pageURL: page)
                             }
-                            .font(.caption2.weight(.semibold))
-                            .buttonStyle(.bordered)
                         }
-                        if row.media == nil && row.page == nil {
-                            Button("第\(row.episode)集") {}
-                                .font(.caption2.weight(.semibold))
-                                .buttonStyle(.bordered)
-                                .disabled(true)
-                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .disabled(row.media == nil && row.page == nil)
                     }
                     if available.count > 5 {
                         Text("另有 \(available.count - 5) 集")
@@ -227,6 +219,11 @@ struct FollowListView: View {
                 repairPageMap(item)
             } label: {
                 Label("修复页面地址", systemImage: "link.badge.plus")
+            }
+            Button {
+                store.resetToPageOnly(id: item.id)
+            } label: {
+                Label("恢复页面地址", systemImage: "arrow.uturn.backward")
             }
         }
     }

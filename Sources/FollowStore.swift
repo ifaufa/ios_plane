@@ -27,6 +27,8 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var userAgent: String?
     /// 最近一次失败原因
     var lastFailureReason: String?
+    /// 最近一次"检测到新集"的时间（用于列表排序）
+    var lastUpdatedAt: Date?
     /// 最近一次"获得兜底名额"的时间（用于轮转）
     var lastFallbackAt: Date?
     /// 本轮因名额不足而未做兜底，等待下一轮
@@ -157,6 +159,7 @@ final class FollowStore: ObservableObject {
         if pageLatest > seen {
             items[index].lastSeenEpisode = pageLatest
             items[index].latestEpisode = max(items[index].latestEpisode, pageLatest)
+            items[index].lastUpdatedAt = Date()
             if let link = map[pageLatest] { items[index].latestEpisodeURL = link }
             let fresh = newRange.filter { $0 > 0 }
             items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []) + fresh
@@ -285,5 +288,30 @@ final class FollowStore: ObservableObject {
 
     func clearMedia(id: UUID, episode: Int) {
         invalidateMedia(id: id, episode: episode, reason: "手动清除")
+    }
+
+    /// 恢复为"刚添加追更时"的状态：清空全部直链，只保留剧集页面地址
+    func resetToPageOnly(id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let cleared = (items[index].mediaMap ?? [:]).count
+        items[index].mediaMap = nil
+        items[index].mediaAddedAt = nil
+        // 老数据清理：knownEpisodes 里遗留的 m3u8 条目
+        items[index].knownEpisodes = items[index].knownEpisodes.filter {
+            !$0.value.lowercased().contains(".m3u8")
+        }
+        persist()
+        DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle
+                             + "》已恢复为页面地址模式（清空 " + String(cleared) + " 条直链）")
+    }
+
+    /// 列表排序：最近有更新的在最上；其次按上次检查/添加时间
+    var sortedItems: [FollowItem] {
+        items.sorted { a, b in
+            let aTime = a.lastUpdatedAt ?? a.lastCheckedAt ?? .distantPast
+            let bTime = b.lastUpdatedAt ?? b.lastCheckedAt ?? .distantPast
+            if aTime != bTime { return aTime > bTime }
+            return a.seriesTitle < b.seriesTitle
+        }
     }
 }
