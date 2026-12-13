@@ -132,20 +132,29 @@ struct FollowListView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    ForEach(available.prefix(5), id: \.episode) { row in
+                    ForEach(available.prefix(3), id: \.episode) { row in
                         let isLatest = row.episode == available.last?.episode
-                        let suffix = row.media != nil ? (isLatest ? "（最新）" : "")
-                            : (row.page != nil ? " · 浏览器" : "")
-                        Button("第\(row.episode)集\(suffix)") {
-                            if row.media != nil {
+                        if row.media != nil {
+                            Button("第\(row.episode)集" + (isLatest ? "（最新）" : "")) {
                                 download(item, episode: row.episode)
-                            } else if let page = row.page {
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                        }
+                        if let page = row.page {
+                            Button(row.media != nil ? "第\(row.episode)集 · 打开"
+                                                    : "第\(row.episode)集 · 浏览器") {
                                 openInBrowser(item, episode: row.episode, pageURL: page)
                             }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
                         }
-                        .font(.caption2.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .disabled(row.media == nil && row.page == nil)
+                        if row.media == nil && row.page == nil {
+                            Button("第\(row.episode)集") {}
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .disabled(true)
+                        }
                     }
                     if available.count > 5 {
                         Text("另有 \(available.count - 5) 集")
@@ -214,6 +223,36 @@ struct FollowListView: View {
             } label: {
                 Label("从页面重新获取封面", systemImage: "arrow.triangle.2.circlepath")
             }
+            Button {
+                repairPageMap(item)
+            } label: {
+                Label("修复页面地址", systemImage: "link.badge.plus")
+            }
+        }
+    }
+
+    /// 重新抓剧集页，重建"集号→页面地址"（只补空缺，不动直链）
+    private func repairPageMap(_ item: FollowItem) {
+        Task {
+            guard let url = URL(string: item.pageURL) else { return }
+            let outcome = await FollowScout.fetch(url, cookies: item.cookies, userAgent: item.userAgent)
+            guard let html = outcome.html else {
+                DiagnosticsLog.write("[追更] 修复页面地址失败：抓取失败")
+                return
+            }
+            let pages = FollowScout.episodePageLinks(in: html, base: url)
+            guard !pages.isEmpty else {
+                DiagnosticsLog.write("[追更] 修复页面地址失败：页面未提供集链接")
+                return
+            }
+            FollowStore.shared.update(id: item.id) { stored in
+                var map = stored.episodePageMap ?? [:]
+                for (episode, link) in pages where map[episode] == nil {
+                    map[episode] = link
+                }
+                stored.episodePageMap = map
+            }
+            DiagnosticsLog.write("[追更] 修复页面地址 " + String(pages.count) + " 条")
         }
     }
 
@@ -262,7 +301,17 @@ struct FollowListView: View {
     }
 
     private func download(_ item: FollowItem, episode: Int) {
-        guard let text = item.mediaURL(episode), let url = URL(string: text) else { return }
+        guard let text = item.mediaURL(episode) else {
+            // 直链过期或不存在：回收并改用浏览器
+            if item.rawMediaURL(episode) != nil {
+                store.invalidateMedia(id: item.id, episode: episode, reason: "超过有效期")
+            }
+            if let page = item.pageURL(episode) {
+                openInBrowser(item, episode: episode, pageURL: page)
+            }
+            return
+        }
+        guard let url = URL(string: text) else { return }
         DownloadManager.shared.start(url: url,
                                      title: item.seriesTitle + " 第" + String(episode) + "集")
         store.markEpisodeHandled(id: item.id, episode: episode)

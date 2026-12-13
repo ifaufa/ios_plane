@@ -197,7 +197,7 @@ final class FollowScheduler: ObservableObject {
         var queue: [(Int, String)] = []
         for episode in newRange {
             guard episode > (owned.max() ?? 0),
-                  let link = result.episodeMap[episode] ?? item.knownEpisodes[episode] else { continue }
+                  let link = result.episodeMap[episode] else { continue }
             queue.append((episode, link))
         }
         let limited = queue.prefix(5)

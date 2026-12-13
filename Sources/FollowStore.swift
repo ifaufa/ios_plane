@@ -39,15 +39,32 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var mediaMap: [Int: String]?
     /// 集号 → 剧集页面地址（无直链时用浏览器打开）
     var episodePageMap: [Int: String]?
+    /// 集号 → 直链写入时间（用于判断鉴权是否过期）
+    var mediaAddedAt: [Int: Double]?
+
+    /// 直链有效期（秒）：带 auth 的地址通常 1 小时内失效，留余量
+    static let mediaTTL: Double = 45 * 60
 
     func mediaURL(_ episode: Int) -> String? {
-        if let value = mediaMap?[episode], !value.isEmpty { return value }
-        if let legacy = knownEpisodes[episode], legacy.lowercased().contains(".m3u8") { return legacy }
-        return nil
+        guard let value = mediaMap?[episode], !value.isEmpty else { return nil }
+        if isMediaStale(episode) { return nil }
+        return value
+    }
+
+    /// 原始直链（不管是否过期，供下载失败诊断用）
+    func rawMediaURL(_ episode: Int) -> String? {
+        guard let value = mediaMap?[episode], !value.isEmpty else { return nil }
+        return value
+    }
+
+    func isMediaStale(_ episode: Int) -> Bool {
+        guard let stamp = mediaAddedAt?[episode] else { return false }
+        return Date().timeIntervalSince1970 - stamp > FollowItem.mediaTTL
     }
 
     func pageURL(_ episode: Int) -> String? {
         if let value = episodePageMap?[episode], !value.isEmpty { return value }
+        // 兼容旧数据：knownEpisodes 里非 .m3u8 的当页面地址
         if let legacy = knownEpisodes[episode], !legacy.lowercased().contains(".m3u8") { return legacy }
         return nil
     }
@@ -112,15 +129,22 @@ final class FollowStore: ObservableObject {
                map: [Int: String], pageMap: [Int: String] = [:], id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
 
-        for (episode, link) in map {
-            items[index].knownEpisodes[episode] = link
+        if !map.isEmpty {
             var media = items[index].mediaMap ?? [:]
-            media[episode] = link
+            var stamps = items[index].mediaAddedAt ?? [:]
+            let now = Date().timeIntervalSince1970
+            for (episode, link) in map {
+                media[episode] = link
+                stamps[episode] = now
+            }
             items[index].mediaMap = media
+            items[index].mediaAddedAt = stamps
         }
-        for (episode, link) in pageMap {
+        if !pageMap.isEmpty {
             var pages = items[index].episodePageMap ?? [:]
-            pages[episode] = link
+            for (episode, link) in pageMap where pages[episode] == nil {
+                pages[episode] = link
+            }
             items[index].episodePageMap = pages
         }
         items[index].lastCheckedAt = Date()
@@ -225,23 +249,41 @@ final class FollowStore: ObservableObject {
         FollowNotifier.updateBadge(unreadCount: unreadCount)
     }
 
-    /// 回填某一集的媒体地址（浏览器嗅探到后调用）
+    /// 回填某一集的媒体地址（浏览器嗅探到后调用）：只写 mediaMap，绝不覆盖页面地址
     func setMedia(id: UUID, episode: Int, url: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         var map = items[index].mediaMap ?? [:]
         map[episode] = url
         items[index].mediaMap = map
-        items[index].knownEpisodes[episode] = url
+        var stamps = items[index].mediaAddedAt ?? [:]
+        stamps[episode] = Date().timeIntervalSince1970
+        items[index].mediaAddedAt = stamps
         persist()
-        DiagnosticsLog.write("[追更] 回填媒体地址 第" + String(episode) + "集")
+        DiagnosticsLog.write("[追更] 回填媒体地址 第" + String(episode) + "集（页面地址保留）")
+    }
+
+    /// 写入剧集页面地址：只补空缺，不覆盖已有
+    func setPage(id: UUID, episode: Int, url: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var pages = items[index].episodePageMap ?? [:]
+        if pages[episode] == nil { pages[episode] = url }
+        items[index].episodePageMap = pages
+        persist()
+    }
+
+    /// 回收失效直链（保留页面地址）
+    func invalidateMedia(id: UUID, episode: Int, reason: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var map = items[index].mediaMap ?? [:]
+        guard map[episode] != nil else { return }
+        map.removeValue(forKey: episode)
+        items[index].mediaMap = map
+        if var stamps = items[index].mediaAddedAt { stamps.removeValue(forKey: episode); items[index].mediaAddedAt = stamps }
+        persist()
+        DiagnosticsLog.write("[追更] 第" + String(episode) + "集直链已回收（" + reason + "），保留页面地址")
     }
 
     func clearMedia(id: UUID, episode: Int) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        var map = items[index].mediaMap ?? [:]
-        map.removeValue(forKey: episode)
-        items[index].mediaMap = map
-        items[index].knownEpisodes.removeValue(forKey: episode)
-        persist()
+        invalidateMedia(id: id, episode: episode, reason: "手动清除")
     }
 }
