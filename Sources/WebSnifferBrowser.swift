@@ -285,6 +285,7 @@ final class BrowserModel: NSObject, ObservableObject {
                                                   injectionTime: .atDocumentEnd,
                                                   forMainFrameOnly: true))
         }
+        injectedOverlayMode = BrowserDefaults.overlayMode
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -374,6 +375,8 @@ final class BrowserModel: NSObject, ObservableObject {
 
     /// 选剧模式：页面点击卡片后回传（JSON 字符串）
     var onFollowPick: ((String) -> Void)?
+    /// 页签注入悬浮窗屏蔽脚本时使用的模式（用于检测设置变更后刷新）
+    var injectedOverlayMode: Int = -1
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
@@ -1106,6 +1109,7 @@ struct WebSnifferBrowser: View {
     @State private var followScout: FollowScout.Scout?
     @State private var pickMode = false
     @State private var revealPrivate = false
+    @AppStorage(BrowserDefaults.overlayKey) private var overlayMode = 0
     @State private var toastTask: Task<Void, Never>?
 
     /// 从追更列表进入时的上下文：用于嗅探回填
@@ -1274,6 +1278,29 @@ struct WebSnifferBrowser: View {
         }
     }
 
+    /// 本页恢复显示（撤销悬浮窗屏蔽）
+    private func restoreOverlayForCurrentPage() {
+        Task {
+            _ = try? await model.tabs.activeWebView?
+                .evaluateJavaScript("window.__hgOverlayRestore ? window.__hgOverlayRestore() : 'noop'")
+            DiagnosticsLog.write("[悬浮窗] 本页已恢复显示")
+        }
+        toast = "本页已恢复显示（刷新或重开页签后重新生效）"
+    }
+
+    /// 设置里的屏蔽档位变了 → 刷新当前页，让新脚本生效
+    private func syncOverlayModeIfNeeded() {
+        guard model.injectedOverlayMode >= 0 else { return }
+        let mode = BrowserDefaults.overlayMode
+        guard mode != model.injectedOverlayMode else { return }
+        model.injectedOverlayMode = mode
+        let current = model.webView.url?.absoluteString ?? ""
+        guard !current.isEmpty, !current.contains("about:blank") else { return }
+        model.webView.reload()
+        DiagnosticsLog.write("[悬浮窗] 模式变更为 " + String(mode) + "，已刷新当前页")
+        if mode > 0 { toast = "屏蔽模式已更新，正在刷新页面" }
+    }
+
     /// 打开指定地址（全新会话 + 挂载后加载 + 一次重试），必要时抓取封面
     private func openInitialURL() async {
         // 未指定初始地址时，使用"浏览器默认打开网址"（最多 3 个，隐私页签）
@@ -1417,6 +1444,13 @@ struct WebSnifferBrowser: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if overlayMode > 0 {
+                        Button {
+                            restoreOverlayForCurrentPage()
+                        } label: {
+                            Image(systemName: "eye.slash")
+                        }
+                    }
                     Button {
                         togglePickMode()
                     } label: {
@@ -1483,6 +1517,10 @@ struct WebSnifferBrowser: View {
                     Task { await handleFollowPick(text) }
                 }
                 await openInitialURL()
+                syncOverlayModeIfNeeded()
+            }
+            .onChange(of: model.tabs.activeID) { _ in
+                syncOverlayModeIfNeeded()
             }
             .onChange(of: model.candidates.count) { _ in
                 guard let id = backfillItemID, let episode = backfillEpisode else { return }
