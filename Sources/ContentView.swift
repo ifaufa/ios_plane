@@ -1454,7 +1454,6 @@ struct EngineSettingsView: View {
     @AppStorage("library.recentCount") private var recentCount = 5
     @AppStorage(BrowserDefaults.enabledKey) private var defaultURLsEnabled = false
     @State private var defaultURLFields: [String] = BrowserDefaults.urls
-    @AppStorage(BrowserDefaults.overlayKey) private var overlayMode = 0
     @AppStorage(PlayerView.autoLandscapeKey) private var autoLandscape = true
     @AppStorage("playback.clockMode") private var clockMode = 0
     @AppStorage("playback.gravity") private var gravityDefault = 0
@@ -1563,24 +1562,20 @@ struct EngineSettingsView: View {
                     Text("最多 3 个；开启后每次打开内置浏览器会清空旧页签并按顺序各开一个页签。这些页签的地址栏与页签标题不显示真实地址（长按地址栏 3 秒可临时查看），且不写入历史记录。")
                 }
                 Section {
-                    Picker("屏蔽页面悬浮窗", selection: $overlayMode) {
-                        Text("关").tag(0)
-                        Text("智能（贴边小窗体）").tag(1)
-                        Text("严格（所有贴边固定层）").tag(2)
-                        Text("自选（点选一次，全局生效）").tag(3)
-                    }
-                    if overlayMode == 3 {
-                        Text("在页面中点击一次要屏蔽的悬浮窗即可记录规则（全局生效）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("清空已记录的规则") {
-                            BrowserDefaults.clearOverlaySelectors()
+                    NavigationLink {
+                        OverlayRulesView()
+                    } label: {
+                        HStack {
+                            Label("已屏蔽的元素", systemImage: "eye.slash")
+                            Spacer()
+                            Text(String(OverlayRulesStore.totalCount) + " 条")
+                                .foregroundStyle(.secondary)
                         }
                     }
                 } header: {
                     Text("浏览器显示")
                 } footer: {
-                    Text("屏蔽只作用于界面层：含播放器/输入控件的悬浮层会被跳过，避免把控制条隐藏掉。若误屏蔽，可把档位改回「关」，重新打开浏览器生效。")
+                    Text("在浏览器工具栏点「眼睛」进入点选模式，点一下页面上的浮窗即可屏蔽；规则按站点保存，可在上方逐站清除或全部清空。关闭点选模式后仍保持屏蔽，可正常浏览。")
                 }
                 Section {
                     Toggle("播放时自动旋转为横屏", isOn: $autoLandscape)

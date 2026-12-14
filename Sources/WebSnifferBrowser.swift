@@ -208,6 +208,18 @@ final class BrowserModel: NSObject, ObservableObject {
         }
     }
 
+    /// 页面加载完成后，套用该站点的点选屏蔽规则
+    func applyOverlayRules(for view: WKWebView, host: String) {
+        guard !host.isEmpty else { return }
+        let rules = OverlayRulesStore.rules(for: host)
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let text = String(data: data, encoding: .utf8) else { return }
+        view.evaluateJavaScript("window.__hgOverlaySetRules && window.__hgOverlaySetRules(\(text));")
+        if !rules.isEmpty {
+            DiagnosticsLog.write("[悬浮窗] 本站规则 " + String(rules.count) + " 条 @" + host)
+        }
+    }
+
     func recordVisit(_ url: URL, title: String?) {
         // 隐私页签（默认打开网址）不写入历史
         if tabs.activeTab?.isPrivate == true { return }
@@ -278,14 +290,10 @@ final class BrowserModel: NSObject, ObservableObject {
         controller.add(self, name: "followPick")
         controller.add(self, name: "overlayPick")
 
-        let overlay = BrowserOverlayBlocker.script(mode: BrowserDefaults.overlayMode,
-                                                   selectors: BrowserDefaults.overlaySelectors)
-        if !overlay.isEmpty {
-            controller.addUserScript(WKUserScript(source: overlay,
-                                                  injectionTime: .atDocumentEnd,
-                                                  forMainFrameOnly: true))
-        }
-        injectedOverlayMode = BrowserDefaults.overlayMode
+        let overlay = BrowserOverlayBlocker.script(rules: [])
+        controller.addUserScript(WKUserScript(source: overlay,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -375,8 +383,8 @@ final class BrowserModel: NSObject, ObservableObject {
 
     /// 选剧模式：页面点击卡片后回传（JSON 字符串）
     var onFollowPick: ((String) -> Void)?
-    /// 页签注入悬浮窗屏蔽脚本时使用的模式（用于检测设置变更后刷新）
-    var injectedOverlayMode: Int = -1
+    /// 当前是否处于"点选屏蔽"状态
+    var overlayPicking = false
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
@@ -972,6 +980,7 @@ extension BrowserModel: WKNavigationDelegate {
         pendingHTTPFallback = nil
         if let url = webView.url {
             recordVisit(url, title: webView.title)
+            applyOverlayRules(for: webView, host: url.host ?? "")
         }
         applyAdBlockState(for: webView.url?.host)
         pollResourceEntries()
@@ -1037,8 +1046,12 @@ extension BrowserModel: WKScriptMessageHandler {
         }
         if message.name == "overlayPick", let signature = message.body as? String {
             DispatchQueue.main.async {
-                BrowserDefaults.addOverlaySelector(signature)
-                DiagnosticsLog.write("[悬浮窗] 已记录屏蔽规则 " + signature)
+                let host = self.webView.url?.host ?? ""
+                if OverlayRulesStore.add(signature, host: host) {
+                    DiagnosticsLog.write("[悬浮窗] 已记录 " + signature + " @" + host)
+                }
+                self.webView.evaluateJavaScript(
+                    "window.__hgOverlayApply && window.__hgOverlayApply(\"" + signature + "\")")
             }
             return
         }
@@ -1109,7 +1122,7 @@ struct WebSnifferBrowser: View {
     @State private var followScout: FollowScout.Scout?
     @State private var pickMode = false
     @State private var revealPrivate = false
-    @AppStorage(BrowserDefaults.overlayKey) private var overlayMode = 0
+    @AppStorage(BrowserDefaults.enabledKey) private var defaultURLsEnabled = false
     @State private var toastTask: Task<Void, Never>?
 
     /// 从追更列表进入时的上下文：用于嗅探回填
@@ -1278,6 +1291,15 @@ struct WebSnifferBrowser: View {
         }
     }
 
+    /// 切换"点选屏蔽"：开启后点击页面元素即隐藏并记住；关闭后正常浏览
+    private func toggleOverlayPick() {
+        model.overlayPicking.toggle()
+        let on = model.overlayPicking
+        model.webView.evaluateJavaScript("window.__hgSetPick && window.__hgSetPick(\(on ? "true" : "false"))")
+        toast = on ? "点选屏蔽已开启：点击页面元素即可隐藏" : "已退出点选屏蔽，可正常浏览"
+        DiagnosticsLog.write("[悬浮窗] 点选屏蔽 " + (on ? "开启" : "关闭"))
+    }
+
     /// 本页恢复显示（撤销悬浮窗屏蔽）
     private func restoreOverlayForCurrentPage() {
         Task {
@@ -1286,19 +1308,6 @@ struct WebSnifferBrowser: View {
             DiagnosticsLog.write("[悬浮窗] 本页已恢复显示")
         }
         toast = "本页已恢复显示（刷新或重开页签后重新生效）"
-    }
-
-    /// 设置里的屏蔽档位变了 → 刷新当前页，让新脚本生效
-    private func syncOverlayModeIfNeeded() {
-        guard model.injectedOverlayMode >= 0 else { return }
-        let mode = BrowserDefaults.overlayMode
-        guard mode != model.injectedOverlayMode else { return }
-        model.injectedOverlayMode = mode
-        let current = model.webView.url?.absoluteString ?? ""
-        guard !current.isEmpty, !current.contains("about:blank") else { return }
-        model.webView.reload()
-        DiagnosticsLog.write("[悬浮窗] 模式变更为 " + String(mode) + "，已刷新当前页")
-        if mode > 0 { toast = "屏蔽模式已更新，正在刷新页面" }
     }
 
     /// 打开指定地址（全新会话 + 挂载后加载 + 一次重试），必要时抓取封面
@@ -1444,12 +1453,10 @@ struct WebSnifferBrowser: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if overlayMode > 0 {
-                        Button {
-                            restoreOverlayForCurrentPage()
-                        } label: {
-                            Image(systemName: "eye.slash")
-                        }
+                    Button {
+                        toggleOverlayPick()
+                    } label: {
+                        Image(systemName: model.overlayPicking ? "eye.slash.fill" : "eye.slash")
                     }
                     Button {
                         togglePickMode()
@@ -1517,10 +1524,9 @@ struct WebSnifferBrowser: View {
                     Task { await handleFollowPick(text) }
                 }
                 await openInitialURL()
-                syncOverlayModeIfNeeded()
-            }
-            .onChange(of: model.tabs.activeID) { _ in
-                syncOverlayModeIfNeeded()
+                if let host = model.webView.url?.host {
+                    model.applyOverlayRules(for: model.webView, host: host)
+                }
             }
             .onChange(of: model.candidates.count) { _ in
                 guard let id = backfillItemID, let episode = backfillEpisode else { return }
