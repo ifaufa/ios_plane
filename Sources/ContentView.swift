@@ -1452,6 +1452,9 @@ struct EngineSettingsView: View {
     @AppStorage(LibraryGrouping.groupPrefKey) private var groupBySeries = true
     @AppStorage("library.recentEnabled") private var recentEnabled = true
     @AppStorage("library.recentCount") private var recentCount = 5
+    @AppStorage(BrowserDefaults.enabledKey) private var defaultURLsEnabled = false
+    @State private var defaultURLFields: [String] = BrowserDefaults.urls
+    @AppStorage(BrowserDefaults.overlayKey) private var overlayMode = 0
     @AppStorage(PlayerView.autoLandscapeKey) private var autoLandscape = true
     @AppStorage("playback.clockMode") private var clockMode = 0
     @AppStorage("playback.gravity") private var gravityDefault = 0
@@ -1525,15 +1528,59 @@ struct EngineSettingsView: View {
                     Toggle("按系列分组（可折叠）", isOn: $groupBySeries)
                     Toggle("显示「最近在看」", isOn: $recentEnabled)
                     Picker("最近在看 显示条数", selection: $recentCount) {
+                        Text("1 条").tag(1)
                         Text("3 条").tag(3)
                         Text("5 条").tag(5)
-                        Text("10 条").tag(10)
                     }
                     .disabled(!recentEnabled)
+                    .onAppear {
+                        if recentCount == 10 { recentCount = 5 }
+                    }
                 } header: {
                     Text("视频库")
                 } footer: {
                     Text("开启后，同一系列的集数会折叠成一组，单条视频仍平铺显示；折叠状态会被记住。与连播共用同一套标题解析（第N集 / EP16 / S01E16 等）。关闭「最近在看」后首页不再显示该分区，播放进度仍会记录。")
+                }
+                Section {
+                    Toggle("打开浏览器时使用默认网址", isOn: $defaultURLsEnabled)
+                    ForEach(0..<3, id: \.self) { index in
+                        TextField("默认网址 \(index + 1)（可留空）", text: Binding(
+                            get: { index < defaultURLFields.count ? defaultURLFields[index] : "" },
+                            set: { value in
+                                while defaultURLFields.count < 3 { defaultURLFields.append("") }
+                                defaultURLFields[index] = value
+                                BrowserDefaults.setURLs(defaultURLFields)
+                            }
+                        ))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .disabled(!defaultURLsEnabled)
+                    }
+                } header: {
+                    Text("浏览器默认打开网址")
+                } footer: {
+                    Text("最多 3 个；开启后每次打开内置浏览器会清空旧页签并按顺序各开一个页签。这些页签的地址栏与页签标题不显示真实地址（长按地址栏 3 秒可临时查看），且不写入历史记录。")
+                }
+                Section {
+                    Picker("屏蔽页面悬浮窗", selection: $overlayMode) {
+                        Text("关").tag(0)
+                        Text("智能（贴边小窗体）").tag(1)
+                        Text("严格（所有贴边固定层）").tag(2)
+                        Text("自选（点选一次，全局生效）").tag(3)
+                    }
+                    if overlayMode == 3 {
+                        Text("在页面中点击一次要屏蔽的悬浮窗即可记录规则（全局生效）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("清空已记录的规则") {
+                            BrowserDefaults.clearOverlaySelectors()
+                        }
+                    }
+                } header: {
+                    Text("浏览器显示")
+                } footer: {
+                    Text("屏蔽只作用于界面层：含播放器/输入控件的悬浮层会被跳过，避免把控制条隐藏掉。若误屏蔽，可把档位改回「关」，重新打开浏览器生效。")
                 }
                 Section {
                     Toggle("播放时自动旋转为横屏", isOn: $autoLandscape)

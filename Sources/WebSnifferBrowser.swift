@@ -209,6 +209,8 @@ final class BrowserModel: NSObject, ObservableObject {
     }
 
     func recordVisit(_ url: URL, title: String?) {
+        // 隐私页签（默认打开网址）不写入历史
+        if tabs.activeTab?.isPrivate == true { return }
         let text = url.absoluteString
         guard !text.isEmpty, !text.hasPrefix("about:") else { return }
         let name = (title?.isEmpty == false ? title! : (url.host ?? text))
@@ -274,6 +276,15 @@ final class BrowserModel: NSObject, ObservableObject {
                                               forMainFrameOnly: true))
         controller.add(self, name: "sniff")
         controller.add(self, name: "followPick")
+        controller.add(self, name: "overlayPick")
+
+        let overlay = BrowserOverlayBlocker.script(mode: BrowserDefaults.overlayMode,
+                                                   selectors: BrowserDefaults.overlaySelectors)
+        if !overlay.isEmpty {
+            controller.addUserScript(WKUserScript(source: overlay,
+                                                  injectionTime: .atDocumentEnd,
+                                                  forMainFrameOnly: true))
+        }
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -1021,6 +1032,13 @@ extension BrowserModel: WKScriptMessageHandler {
             DispatchQueue.main.async { self.onFollowPick?(text) }
             return
         }
+        if message.name == "overlayPick", let signature = message.body as? String {
+            DispatchQueue.main.async {
+                BrowserDefaults.addOverlaySelector(signature)
+                DiagnosticsLog.write("[悬浮窗] 已记录屏蔽规则 " + signature)
+            }
+            return
+        }
         guard message.name == "sniff", let url = message.body as? String else { return }
         DispatchQueue.main.async {
             if Self.isSubtitleURL(url) {
@@ -1087,6 +1105,7 @@ struct WebSnifferBrowser: View {
     @State private var showFollowConfirm = false
     @State private var followScout: FollowScout.Scout?
     @State private var pickMode = false
+    @State private var revealPrivate = false
     @State private var toastTask: Task<Void, Never>?
 
     /// 从追更列表进入时的上下文：用于嗅探回填
@@ -1257,6 +1276,19 @@ struct WebSnifferBrowser: View {
 
     /// 打开指定地址（全新会话 + 挂载后加载 + 一次重试），必要时抓取封面
     private func openInitialURL() async {
+        // 未指定初始地址时，使用"浏览器默认打开网址"（最多 3 个，隐私页签）
+        if initialURL == nil {
+            guard BrowserDefaults.enabled else { return }
+            let urls = BrowserDefaults.urls.compactMap { text -> URL? in
+                let raw = text.contains("://") ? text : "https://" + text
+                return URL(string: raw)
+            }
+            guard !urls.isEmpty else { return }
+            _ = model.tabs.openFresh(urls: urls)
+            address = "默认页"
+            DiagnosticsLog.write("[浏览] 已打开默认网址 " + String(urls.count) + " 个（隐私页签）")
+            return
+        }
         guard let url = initialURL else { return }
         address = url.absoluteString
         guard model.tabs.openSingle(url: url) else {
@@ -1560,14 +1592,37 @@ struct WebSnifferBrowser: View {
         }
     }
 
+    private var isPrivateActive: Bool {
+        model.tabs.activeTab?.isPrivate == true
+    }
+
     private var addressBar: some View {
         HStack(spacing: 8) {
-            TextField("网页地址或 m3u8 链接", text: $address)
+            TextField("网页地址或 m3u8 链接",
+                      text: Binding(
+                        get: {
+                            (isPrivateActive && !revealPrivate) ? "默认页（地址已隐藏）" : address
+                        },
+                        set: { value in
+                            if isPrivateActive && !revealPrivate { return }
+                            address = value
+                        }
+                      ))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
                 .submitLabel(.go)
                 .onSubmit { submit() }
+                .disabled(isPrivateActive && !revealPrivate)
+                .onLongPressGesture(minimumDuration: 3) {
+                    guard isPrivateActive else { return }
+                    revealPrivate = true
+                    toast = "已临时显示真实地址（5 秒）"
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        revealPrivate = false
+                    }
+                }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))

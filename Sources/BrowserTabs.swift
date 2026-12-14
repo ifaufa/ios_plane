@@ -16,6 +16,8 @@ final class BrowserTab: ObservableObject, Identifiable {
 
     var scrollY: Double = 0
     var lastUsedAt = Date()
+    /// 隐私页签（默认打开网址）：地址栏/标题不显示真实地址，且不写入历史
+    var isPrivate = false
     /// 自建导航栈（休眠后仍可后退/前进）
     var stack: [URL] = []
     var stackIndex: Int = -1
@@ -97,6 +99,41 @@ final class BrowserTabsEngine: ObservableObject {
         logState()
         notifyActive()
         return activeWebView
+    }
+
+    /// 全新会话：清空现有页签，按给定地址逐个新建页签（隐私页签）
+    @discardableResult
+    func openFresh(urls: [URL]) -> Bool {
+        guard !urls.isEmpty else { return false }
+        for tab in tabs {
+            if let view = tab.webView {
+                view.stopLoading()
+                view.navigationDelegate = nil
+                view.uiDelegate = nil
+                view.loadHTMLString("<html><body></body></html>", baseURL: nil)
+            }
+        }
+        tabs.removeAll()
+        activeID = nil
+        var opened = false
+        for url in urls.prefix(maxTabs) {
+            let tab = BrowserTab()
+            tab.url = url
+            tab.title = "默认页"
+            tab.isPrivate = true
+            tabs.append(tab)
+            if !opened {
+                activeID = tab.id
+                opened = true
+            }
+        }
+        if let active = activeTab { wake(active) }
+        if let url = urls.first { activeWebView?.load(URLRequest(url: url)) }
+        notifyActive()
+        persist()
+        logState()
+        // 其余页签的首次加载在切换到它们时由 wake/load 触发
+        return opened
     }
 
     /// 全新会话：清空现有页签，只新建一个并加载指定地址
@@ -364,7 +401,8 @@ struct BrowserTabBar: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            Text((engine.tabs.count > 6 ? String(index + 1) + "·" : "") + (tab.title.isEmpty ? "新页签" : tab.title))
+            Text((engine.tabs.count > 6 ? String(index + 1) + "·" : "")
+                 + (tab.isPrivate ? "默认页" : (tab.title.isEmpty ? "新页签" : tab.title)))
                 .font(.caption)
                 .lineLimit(1)
                 .frame(minWidth: 56, maxWidth: engine.tabs.count > 6 ? 88 : 130, alignment: .leading)
