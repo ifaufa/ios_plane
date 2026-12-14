@@ -25,6 +25,14 @@ enum OverlayRulesStore {
         return true
     }
 
+    static func remove(signature: String, host: String) {
+        var dict = all
+        guard var list = dict[host], list.contains(signature) else { return }
+        list.removeAll { $0 == signature }
+        if list.isEmpty { dict.removeValue(forKey: host) } else { dict[host] = list }
+        UserDefaults.standard.set(dict, forKey: key)
+    }
+
     static func removeAll(host: String) {
         var dict = all
         dict.removeValue(forKey: host)

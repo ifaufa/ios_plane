@@ -1044,15 +1044,8 @@ extension BrowserModel: WKScriptMessageHandler {
             DispatchQueue.main.async { self.onFollowPick?(text) }
             return
         }
-        if message.name == "overlayPick", let signature = message.body as? String {
-            DispatchQueue.main.async {
-                let host = self.webView.url?.host ?? ""
-                if OverlayRulesStore.add(signature, host: host) {
-                    DiagnosticsLog.write("[悬浮窗] 已记录 " + signature + " @" + host)
-                }
-                self.webView.evaluateJavaScript(
-                    "window.__hgOverlayApply && window.__hgOverlayApply(\"" + signature + "\")")
-            }
+        if message.name == "overlayPick", let text = message.body as? String {
+            DispatchQueue.main.async { self.handleOverlayPick(text) }
             return
         }
         guard message.name == "sniff", let url = message.body as? String else { return }
@@ -1122,6 +1115,12 @@ struct WebSnifferBrowser: View {
     @State private var followScout: FollowScout.Scout?
     @State private var pickMode = false
     @State private var revealPrivate = false
+    @State private var overlayChain: [OverlayChainLevel] = []
+    @State private var showOverlayChainDialog = false
+    @State private var overlayFixedList: [OverlayChainLevel] = []
+    @State private var showOverlayFixedSheet = false
+    @State private var lastOverlayRule: (host: String, signature: String)?
+    @State private var showUndoOverlay = false
     @AppStorage(BrowserDefaults.enabledKey) private var defaultURLsEnabled = false
     @State private var toastTask: Task<Void, Never>?
 
@@ -1250,6 +1249,10 @@ struct WebSnifferBrowser: View {
 
     private func togglePickMode() {
         pickMode.toggle()
+        if pickMode {
+            model.overlayPicking = false
+            model.webView.evaluateJavaScript("window.__hgSetPick && window.__hgSetPick(false)")
+        }
         guard let view = model.tabs.activeWebView else { return }
         _ = try? view.evaluateJavaScript(Self.coverInstallScript)
         let script = String(format: Self.pickScript, pickMode ? "true" : "false")
@@ -1291,13 +1294,106 @@ struct WebSnifferBrowser: View {
         }
     }
 
-    /// 切换"点选屏蔽"：开启后点击页面元素即隐藏并记住；关闭后正常浏览
+    struct OverlayChainLevel: Identifiable {
+        let id = UUID()
+        let signature: String
+        let label: String
+        let width: Int
+        let height: Int
+    }
+
+    /// 切换"点选屏蔽"：开启后点击页面元素 → 选择层级 → 隐藏并记住；关闭后正常浏览
     private func toggleOverlayPick() {
         model.overlayPicking.toggle()
         let on = model.overlayPicking
+        if on, pickMode {
+            pickMode = false
+            model.webView.evaluateJavaScript("window.__hgPickOn = false;")
+        }
         model.webView.evaluateJavaScript("window.__hgSetPick && window.__hgSetPick(\(on ? "true" : "false"))")
-        toast = on ? "点选屏蔽已开启：点击页面元素即可隐藏" : "已退出点选屏蔽，可正常浏览"
+        showToast(on ? "点选屏蔽已开启：点击页面元素即可屏蔽" : "已退出点选屏蔽，可正常浏览")
         DiagnosticsLog.write("[悬浮窗] 点选屏蔽 " + (on ? "开启" : "关闭"))
+    }
+
+    /// 选中某层后记录规则并立即生效
+    private func applyOverlayRule(signature: String) {
+        guard !signature.isEmpty else { return }
+        let host = model.webView.url?.host ?? ""
+        guard !host.isEmpty else { return }
+        OverlayRulesStore.add(signature, host: host)
+        lastOverlayRule = (host, signature)
+        let rules = OverlayRulesStore.rules(for: host)
+        pushOverlayRules(rules)
+        showUndoOverlay = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            showUndoOverlay = false
+        }
+        showToast("已屏蔽该元素（可撤销）")
+        DiagnosticsLog.write("[悬浮窗] 已记录 " + signature + " @" + host)
+    }
+
+    /// 撤销最近一次屏蔽
+    private func undoLastOverlay() {
+        guard let last = lastOverlayRule else {
+            showToast("没有可撤销的屏蔽")
+            return
+        }
+        OverlayRulesStore.remove(signature: last.1, host: last.0)
+        pushOverlayRules(OverlayRulesStore.rules(for: last.0))
+        lastOverlayRule = nil
+        showUndoOverlay = false
+        showToast("已撤销上一次屏蔽")
+        DiagnosticsLog.write("[悬浮窗] 撤销 " + last.1 + " @" + last.0)
+    }
+
+    private func pushOverlayRules(_ rules: [String]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let text = String(data: data, encoding: .utf8) else { return }
+        model.webView.evaluateJavaScript("window.__hgOverlaySetRules && window.__hgOverlaySetRules(\(text));")
+    }
+
+    /// 点选回调：解析祖先链，弹层级选择
+    private func handleOverlayPick(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let chain = object["chain"] as? [[String: Any]] else { return }
+        overlayChain = chain.compactMap { row in
+            guard let signature = row["sig"] as? String,
+                  let label = row["label"] as? String else { return nil }
+            return OverlayChainLevel(signature: signature,
+                                     label: label,
+                                     width: row["w"] as? Int ?? 0,
+                                     height: row["h"] as? Int ?? 0)
+        }
+        guard !overlayChain.isEmpty else { return }
+        showOverlayChainDialog = true
+    }
+
+    /// 层叠元素列表（针对点不到的浮窗）
+    private func overlayLevelLabel(_ index: Int, _ level: OverlayChainLevel) -> String {
+        let names = ["手指下的元素", "父级（推荐）", "祖父级", "更高层"]
+        let name = index < names.count ? names[index] : "第 " + String(index + 1) + " 层"
+        return name + " · " + level.label + " " + String(level.width) + "×" + String(level.height)
+    }
+
+    private func presentOverlayFixedList() {
+        model.webView.evaluateJavaScript("window.__hgOverlayListFixed ? window.__hgOverlayListFixed() : '[]'") { value, _ in
+            DispatchQueue.main.async {
+                guard let text = value as? String,
+                      let data = text.data(using: .utf8),
+                      let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+                overlayFixedList = rows.compactMap { row in
+                    guard let signature = row["sig"] as? String,
+                          let label = row["label"] as? String else { return nil }
+                    return OverlayChainLevel(signature: signature,
+                                             label: label,
+                                             width: row["w"] as? Int ?? 0,
+                                             height: row["h"] as? Int ?? 0)
+                }
+                showOverlayFixedSheet = true
+            }
+        }
     }
 
     /// 本页恢复显示（撤销悬浮窗屏蔽）
@@ -1453,10 +1549,26 @@ struct WebSnifferBrowser: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if showUndoOverlay {
+                        Button("撤销") { undoLastOverlay() }
+                            .font(.caption)
+                    }
                     Button {
                         toggleOverlayPick()
                     } label: {
                         Image(systemName: model.overlayPicking ? "eye.slash.fill" : "eye.slash")
+                    }
+                    .contextMenu {
+                        Button {
+                            undoLastOverlay()
+                        } label: {
+                            Label("撤销上一次屏蔽", systemImage: "arrow.uturn.backward")
+                        }
+                        Button {
+                            presentOverlayFixedList()
+                        } label: {
+                            Label("从层叠列表选择", systemImage: "square.stack.3d.up")
+                        }
                     }
                     Button {
                         togglePickMode()
@@ -1534,6 +1646,24 @@ struct WebSnifferBrowser: View {
                     $0.url.absoluteString.lowercased().contains(".m3u8")
                 }) else { return }
                 FollowStore.shared.setMedia(id: id, episode: episode, url: candidate.url.absoluteString)
+            }
+            .confirmationDialog("选择要屏蔽的层级",
+                                isPresented: $showOverlayChainDialog,
+                                titleVisibility: .visible) {
+                ForEach(Array(overlayChain.enumerated()), id: \.element.id) { index, level in
+                    Button(overlayLevelLabel(index, level)) {
+                        applyOverlayRule(signature: level.signature)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("默认选「父级」通常才是一个完整的浮窗；选错可用「撤销」恢复。")
+            }
+            .sheet(isPresented: $showOverlayFixedSheet) {
+                OverlayFixedListSheet(items: overlayFixedList) { signature in
+                    applyOverlayRule(signature: signature)
+                    showOverlayFixedSheet = false
+                }
             }
             .sheet(item: $sheetRoute) { route in
                 switch route {

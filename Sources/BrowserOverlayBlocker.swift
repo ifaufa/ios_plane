@@ -84,20 +84,56 @@ enum BrowserOverlayBlocker {
             return 'ok';
           };
           window.__hgSetPick = function(on){
-            window.__hgPickOn = !!on;
-            return window.__hgPickOn ? 'on' : 'off';
+            window.__hgOverlayPickOn = !!on;
+            return window.__hgOverlayPickOn ? 'on' : 'off';
+          };
+          window.__hgOverlayListFixed = function(){
+            try{
+              var out = [];
+              var nodes = document.querySelectorAll('body *');
+              var limit = Math.min(nodes.length, 2400);
+              for (var i = 0; i < limit && out.length < 40; i++){
+                var el = nodes[i];
+                var st;
+                try{ st = getComputedStyle(el); }catch(e){ continue; }
+                if (!(st.position === 'fixed' || st.position === 'sticky')) continue;
+                var r = el.getBoundingClientRect();
+                if (r.width < 24 || r.height < 24) continue;
+                var cls = (el.className && typeof el.className === 'string') ? el.className.trim().split(/\\s+/)[0] : '';
+                out.push({
+                  sig: sig(el),
+                  label: el.tagName.toLowerCase() + (cls ? ('.' + cls) : ''),
+                  w: Math.round(r.width),
+                  h: Math.round(r.height),
+                  top: Math.round(r.top),
+                  left: Math.round(r.left)
+                });
+              }
+              return JSON.stringify(out);
+            }catch(e){ return '[]'; }
           };
           document.addEventListener('click', function(e){
-            if (!window.__hgPickOn) return;
+            if (!window.__hgOverlayPickOn) return;
             var el = e.target;
             if (!el) return;
             e.preventDefault();
             e.stopPropagation();
-            var s = sig(el);
-            if (s && window.webkit && window.webkit.messageHandlers.overlayPick){
-              window.webkit.messageHandlers.overlayPick.postMessage(s);
+            var chain = [];
+            var node = el;
+            for (var i = 0; i < 4 && node; i++){
+              var cls = (node.className && typeof node.className === 'string') ? node.className.trim().split(/\\s+/)[0] : '';
+              var r = node.getBoundingClientRect();
+              chain.push({
+                sig: sig(node),
+                label: node.tagName.toLowerCase() + (cls ? ('.' + cls) : ''),
+                w: Math.round(r.width),
+                h: Math.round(r.height)
+              });
+              node = node.parentElement;
             }
-            hide(el);
+            if (window.webkit && window.webkit.messageHandlers.overlayPick){
+              window.webkit.messageHandlers.overlayPick.postMessage(JSON.stringify({ chain: chain }));
+            }
           }, true);
         })();
         """
