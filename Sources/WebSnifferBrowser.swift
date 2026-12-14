@@ -385,6 +385,8 @@ final class BrowserModel: NSObject, ObservableObject {
     var onFollowPick: ((String) -> Void)?
     /// 当前是否处于"点选屏蔽"状态
     var overlayPicking = false
+    /// 点选屏蔽回传（JSON：{chain:[...]}）
+    var onOverlayPick: ((String) -> Void)?
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
@@ -1045,7 +1047,7 @@ extension BrowserModel: WKScriptMessageHandler {
             return
         }
         if message.name == "overlayPick", let text = message.body as? String {
-            DispatchQueue.main.async { self.handleOverlayPick(text) }
+            DispatchQueue.main.async { self.onOverlayPick?(text) }
             return
         }
         guard message.name == "sniff", let url = message.body as? String else { return }
@@ -1634,6 +1636,9 @@ struct WebSnifferBrowser: View {
             .task {
                 model.onFollowPick = { text in
                     Task { await handleFollowPick(text) }
+                }
+                model.onOverlayPick = { text in
+                    handleOverlayPick(text)
                 }
                 await openInitialURL()
                 if let host = model.webView.url?.host {
