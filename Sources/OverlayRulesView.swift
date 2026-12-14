@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// 已屏蔽元素管理：按站点展开、逐条删除、全部清空
+/// 已屏蔽元素管理：按站点折叠、逐条删除、全部清空
 struct OverlayRulesView: View {
     @State private var hosts: [(host: String, count: Int)] = OverlayRulesStore.hosts
     @State private var rules: [String: [String]] = OverlayRulesStore.all
+    @State private var expanded: Set<String> = []
     @State private var showClearAll = false
 
     var body: some View {
@@ -17,35 +18,59 @@ struct OverlayRulesView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                ForEach(hosts, id: \.host) { row in
-                    Section {
-                        ForEach(rules[row.host] ?? [], id: \.self) { signature in
-                            HStack {
-                                Text(signature)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                Spacer()
-                                Button("删除", role: .destructive) {
-                                    OverlayRulesStore.remove(signature: signature, host: row.host)
-                                    refresh()
-                                    DiagnosticsLog.write("[悬浮窗] 删除规则 " + signature + " @" + row.host)
+                Section {
+                    ForEach(hosts, id: \.host) { row in
+                        DisclosureGroup(isExpanded: Binding(
+                            get: { expanded.contains(row.host) },
+                            set: { isOn in
+                                if isOn { expanded.insert(row.host) } else { expanded.remove(row.host) }
+                            }
+                        )) {
+                            ForEach(rules[row.host] ?? [], id: \.self) { signature in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(signature)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                        if let time = OverlayRulesStore.time(for: signature, host: row.host) {
+                                            Text(Self.relative(time))
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("删除", role: .destructive) {
+                                        OverlayRulesStore.remove(signature: signature, host: row.host)
+                                        refresh()
+                                        DiagnosticsLog.write("[悬浮窗] 删除规则 " + signature + " @" + row.host)
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
-                                .buttonStyle(.borderless)
+                            }
+                            Button("清除本站全部（\(row.count) 条）", role: .destructive) {
+                                OverlayRulesStore.removeAll(host: row.host)
+                                refresh()
+                            }
+                        } label: {
+                            HStack {
+                                Text(row.host)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text("\(row.count) 条")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        Button("清除本站全部（\(row.count) 条）", role: .destructive) {
-                            OverlayRulesStore.removeAll(host: row.host)
-                            refresh()
-                        }
-                    } header: {
-                        Text(row.host)
                     }
+                } header: {
+                    Text("按站点")
+                } footer: {
+                    Text("规则按站点（host）保存，同站不同页面共用；删除或清空后刷新页面即可恢复显示。")
                 }
 
                 Section {
                     Button("全部清空", role: .destructive) { showClearAll = true }
-                } footer: {
-                    Text("规则按站点（host）保存，同站不同页面共用；删除或清空后刷新页面即可恢复显示。")
                 }
             }
         }
@@ -59,6 +84,7 @@ struct OverlayRulesView: View {
             Button("全部清空", role: .destructive) {
                 OverlayRulesStore.clearAll()
                 refresh()
+                expanded.removeAll()
                 DiagnosticsLog.write("[悬浮窗] 已清空全部站点规则")
             }
             Button("取消", role: .cancel) {}
@@ -70,6 +96,15 @@ struct OverlayRulesView: View {
     private func refresh() {
         hosts = OverlayRulesStore.hosts
         rules = OverlayRulesStore.all
+        expanded = expanded.intersection(Set(hosts.map { $0.host }))
+    }
+
+    private static func relative(_ date: Date) -> String {
+        let seconds = Int(Date().timeIntervalSince(date))
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return String(seconds / 60) + " 分钟前" }
+        if seconds < 86400 { return String(seconds / 3600) + " 小时前" }
+        return String(seconds / 86400) + " 天前"
     }
 }
 
