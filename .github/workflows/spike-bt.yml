@@ -24,7 +24,7 @@ jobs:
             tar xjf boost.tar.bz2 boost_1_87_0/boost
           fi
           LT=""
-          for v in 1.2.20 1.2.19; do
+          for v in 2.0.16; do
             if curl -sL -o lt.tar.gz "https://github.com/arvidn/libtorrent/archive/refs/tags/v${v}.tar.gz"; then
               if tar tzf lt.tar.gz >/dev/null 2>&1; then
                 tar xzf lt.tar.gz
@@ -44,6 +44,33 @@ jobs:
       - name: Compile libtorrent for iOS arm64 (parallel, no openssl)
         run: |
           cd spike
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp")
+          src = p.read_text()
+          if "TORRENT_FWD_CALL_VOID" not in src:
+              src = src.replace(
+                  "#define TORRENT_FWD_CALL(x) \\\n\treturn boost::apply_visitor([&](auto& s){ return s.x; }, *this)",
+                  "#define TORRENT_FWD_CALL(x) \\\n\treturn boost::apply_visitor([&](auto& s){ return s.x; }, *this)\n\n#define TORRENT_FWD_CALL_VOID(x) \\\n\tboost::apply_visitor([&](auto& s) -> void { s.x; }, *this)"
+              )
+              lines = src.splitlines()
+              out = []
+              in_void = False
+              for line in lines:
+                  if re.match(r"\s*void\s+\w+\s*\(", line):
+                      in_void = True
+                  if in_void and "TORRENT_FWD_CALL(" in line:
+                      line = line.replace("TORRENT_FWD_CALL(", "TORRENT_FWD_CALL_VOID(")
+                  if in_void and line.strip() == "}":
+                      in_void = False
+                  out.append(line)
+              src = "\n".join(out) + "\n"
+              p.write_text(src)
+              print("patched polymorphic_socket.hpp")
+          else:
+              print("already patched")
+          PY
+          grep -n "TORRENT_FWD_CALL_VOID" libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp | head -20
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p obj out
           TS_INC="$(dirname "$(find try_signal -name 'try_signal.hpp' | head -1)")"
