@@ -1,0 +1,67 @@
+name: spike-bt
+
+on:
+  push:
+    paths:
+      - '.github/workflows/spike-bt.yml'
+      - 'spike/**'
+  workflow_dispatch:
+
+jobs:
+  build-libtorrent:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
+
+      - name: Fetch Boost headers + libtorrent source
+        run: |
+          mkdir -p spike && cd spike
+          curl -sL -o boost.tar.bz2 https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2
+          echo "boost downloaded: $(ls -lh boost.tar.bz2 | awk '{print $5}')"
+          tar xjf boost.tar.bz2 boost_1_84_0/boost
+          curl -sL -o lt.tar.gz https://github.com/arvidn/libtorrent/archive/refs/tags/v2.0.9.tar.gz
+          tar xzf lt.tar.gz
+          ls -d boost_1_84_0 libtorrent-2.0.9 && du -sh boost_1_84_0 libtorrent-2.0.9
+
+      - name: Compile libtorrent for iOS arm64
+        run: |
+          cd spike
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          mkdir -p obj out
+          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O2 -fPIC -isysroot $SDK -I libtorrent-2.0.9/include -I boost_1_84_0 -DTORRENT_USE_OPENSSL=0 -DTORRENT_DISABLE_LOGGING"
+          ls libtorrent-2.0.9/src/*.cpp | wc -l
+          set +e
+          fail=0
+          for f in libtorrent-2.0.9/src/*.cpp; do
+            xcrun --sdk iphoneos clang++ $CXXFLAGS -c "$f" -o "obj/$(basename "$f" .cpp).o" 2> "obj/$(basename "$f" .cpp).err"
+            if [ $? -ne 0 ]; then
+              echo "FAILED: $f"
+              head -30 "obj/$(basename "$f" .cpp).err"
+              fail=$((fail+1))
+            fi
+          done
+          echo "failed files: $fail"
+          echo "objects: $(ls obj/*.o 2>/dev/null | wc -l)"
+          if [ $fail -eq 0 ]; then
+            ar rcs out/libtorrent.a obj/*.o
+            ls -lh out/libtorrent.a
+            echo "SPIKE_OK"
+          else
+            echo "SPIKE_HAS_FAILURES"
+            grep -h "error:" obj/*.err | sort | uniq -c | sort -rn | head -40
+          fi
+          exit 0
+
+      - name: Upload objects/logs on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-bt-logs
+          path: |
+            spike/out/libtorrent.a
+            spike/obj/*.err
+          if-no-files-found: ignore
