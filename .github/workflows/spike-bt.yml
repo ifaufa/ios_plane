@@ -19,44 +19,51 @@ jobs:
       - name: Fetch Boost headers + libtorrent source
         run: |
           mkdir -p spike && cd spike
-          curl -sL -o boost.tar.bz2 https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2
-          echo "boost downloaded: $(ls -lh boost.tar.bz2 | awk '{print $5}')"
-          tar xjf boost.tar.bz2 boost_1_84_0/boost
-          curl -sL -o lt.tar.gz https://github.com/arvidn/libtorrent/archive/refs/tags/v2.0.9.tar.gz
-          tar xzf lt.tar.gz
-          ls -d boost_1_84_0 libtorrent-2.0.9 && du -sh boost_1_84_0 libtorrent-2.0.9
+          if [ ! -d boost_1_84_0 ]; then
+            curl -sL -o boost.tar.bz2 https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2
+            tar xjf boost.tar.bz2 boost_1_84_0/boost
+          fi
+          if [ ! -d libtorrent-2.0.9 ]; then
+            curl -sL -o lt.tar.gz https://github.com/arvidn/libtorrent/archive/refs/tags/v2.0.9.tar.gz
+            tar xzf lt.tar.gz
+          fi
+          ls -d boost_1_84_0 libtorrent-2.0.9
+          grep -n "TORRENT_USE_OPENSSL" libtorrent-2.0.9/include/libtorrent/ssl.hpp | head -10
+          head -40 libtorrent-2.0.9/include/libtorrent/ssl.hpp
 
-      - name: Compile libtorrent for iOS arm64
+      - name: Compile libtorrent for iOS arm64 (parallel, no openssl)
         run: |
           cd spike
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=$SDK"
           mkdir -p obj out
-          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O2 -fPIC -isysroot $SDK -I libtorrent-2.0.9/include -I boost_1_84_0 -DTORRENT_USE_OPENSSL=0 -DTORRENT_DISABLE_LOGGING"
-          ls libtorrent-2.0.9/src/*.cpp | wc -l
+          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I libtorrent-2.0.9/include -I libtorrent-2.0.9/src -I boost_1_84_0 -DTORRENT_DISABLE_LOGGING"
+          export LT_DIR=libtorrent-2.0.9
+          compile_one() {
+            f="$1"; base=$(basename "$f" .cpp)
+            xcrun --sdk iphoneos clang++ $CXXFLAGS -c "$f" -o "obj/$base.o" 2> "obj/$base.err" || echo "FAILED: $f"
+          }
+          export -f compile_one
+          echo "files: $(ls $LT_DIR/src/*.cpp | wc -l)"
           set +e
-          fail=0
-          for f in libtorrent-2.0.9/src/*.cpp; do
-            xcrun --sdk iphoneos clang++ $CXXFLAGS -c "$f" -o "obj/$(basename "$f" .cpp).o" 2> "obj/$(basename "$f" .cpp).err"
-            if [ $? -ne 0 ]; then
-              echo "FAILED: $f"
-              head -30 "obj/$(basename "$f" .cpp).err"
-              fail=$((fail+1))
-            fi
-          done
-          echo "failed files: $fail"
+          ls $LT_DIR/src/*.cpp | xargs -P 6 -I{} bash -c 'compile_one "{}"'
           echo "objects: $(ls obj/*.o 2>/dev/null | wc -l)"
-          if [ $fail -eq 0 ]; then
+          if [ "$(ls obj/*.o 2>/dev/null | wc -l)" -gt 0 ] && [ -z "$(ls obj/*.o | head -1 >/dev/null; grep -l . obj/*.err 2>/dev/null | head -1)" ]; then
+            echo "ALL_OK"
+          fi
+          echo "--- error summary ---"
+          grep -h "error:" obj/*.err 2>/dev/null | sed 's/^.*error: //' | sort | uniq -c | sort -rn | head -30
+          echo "--- failed count ---"
+          grep -l "error:" obj/*.err 2>/dev/null | wc -l
+          if [ -z "$(grep -l "error:" obj/*.err 2>/dev/null)" ]; then
             ar rcs out/libtorrent.a obj/*.o
             ls -lh out/libtorrent.a
             echo "SPIKE_OK"
           else
             echo "SPIKE_HAS_FAILURES"
-            grep -h "error:" obj/*.err | sort | uniq -c | sort -rn | head -40
           fi
           exit 0
 
-      - name: Upload objects/logs on failure
+      - name: Upload libtorrent.a / logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
