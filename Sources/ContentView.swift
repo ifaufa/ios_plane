@@ -471,9 +471,33 @@ struct ContentView: View {
             }
             .fullScreenCover(isPresented: $playback.isFullscreen) {
                 PlayerView(store: playback)
+                    .onAppear {
+                        playback.fullscreenDidAppear = true
+                        DiagnosticsLog.write("[播放] 全屏播放器已呈现")
+                    }
+            }
+            .onChange(of: playback.pendingFullscreen) { want in
+                guard want else { return }
+                DiagnosticsLog.write("[播放] 请求全屏：先关闭弹层，0.45s 后进入全屏")
+                showEngineSettings = false
+                showHeaders = false
+                showDiagnostics = false
+                showBrowser = false
+                showAdd = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    playback.pendingFullscreen = false
+                    playback.fullscreenDidAppear = false
+                    playback.enterFullscreen()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        if playback.isFullscreen, !playback.fullscreenDidAppear {
+                            playback.isFullscreen = false
+                            DiagnosticsLog.write("[播放] 全屏未能呈现，回退为悬浮小窗")
+                        }
+                    }
+                }
             }
             .overlay(alignment: .topLeading) {
-                if playback.isActive, !playback.isFullscreen {
+                if playback.isActive, !playback.isFullscreen, !playback.pendingFullscreen {
                     MiniPlayerWindow(store: playback)
                 }
             }

@@ -43,7 +43,10 @@ final class BtPlaybackCoordinator {
                                  lastPosition: nil)
             DiagnosticsLog.write("[BT流] 开始播放 URL=\(url.absoluteString) 端口=\(port)")
             PlaybackStore.shared.open(video: item, url: url)
-            PlaybackStore.shared.enterFullscreen()
+            // 由根视图统一处理：先关弹层再进全屏（否则 sheet 会挡住 fullScreenCover）
+            PlaybackStore.shared.isFullscreen = false
+            PlaybackStore.shared.requestFullscreenFromRoot()
+            DiagnosticsLog.write("[BT流] 请求根视图进入全屏")
         } catch {
             DiagnosticsLog.write("[BT流] 流服务启动失败: \(error.localizedDescription)")
         }
