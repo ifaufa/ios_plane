@@ -38,7 +38,7 @@ fi
 # 4) 补丁：Xcode Clang 对 Boost.Variant 的 void ?: 推导更严格
 python3 - <<'PY'
 import re, pathlib
-p = pathlib.Path(".ci-cache/bt/libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp")
+p = pathlib.Path("libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp")
 src = p.read_text()
 if "TORRENT_FWD_CALL_VOID" not in src:
     src = src.replace(
