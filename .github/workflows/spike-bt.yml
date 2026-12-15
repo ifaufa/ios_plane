@@ -24,7 +24,7 @@ jobs:
             tar xjf boost.tar.bz2 boost_1_87_0/boost
           fi
           LT=""
-          for v in 2.0.16 2.0.12 2.0.11; do
+          for v in 2.1.3 2.1.2 2.0.16; do
             if curl -sL -o lt.tar.gz "https://github.com/arvidn/libtorrent/archive/refs/tags/v${v}.tar.gz"; then
               if tar tzf lt.tar.gz >/dev/null 2>&1; then
                 tar xzf lt.tar.gz
