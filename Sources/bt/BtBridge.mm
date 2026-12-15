@@ -27,6 +27,7 @@ static std::string gSaveRoot;
 static std::map<std::string, lt::torrent_handle> gHandles;   // taskId -> handle
 static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 add_torrent_alert 绑定
 static std::map<std::string, std::string> gLastStatus;       // 状态变化日志节流
+static std::map<std::string, double> gLastStatusAt;          // 上次写状态日志的时间
 static dispatch_queue_t gQueue = nullptr;
 
 static void BTLog(NSString *msg) {
@@ -97,6 +98,8 @@ static void bt_alert_log(const char *name, lt::alert *a) {
     if (!a) { return; }
     std::string msg;
     try { msg = a->message(); } catch (...) { msg = "?"; }
+    // 过滤回环接口对 tracker 的必然"不可达"噪音
+    if (std::string(name) == "tracker_error" && msg.find("127.0.0.1") != std::string::npos) { return; }
     BTLog([NSString stringWithFormat:@"[BT] alert %s: %s", name, msg.c_str()]);
 }
 
@@ -199,8 +202,12 @@ static void bt_poll(void) {
                     + " total=" + std::to_string((long long)st.total_wanted)
                     + " rate=" + std::to_string((long long)st.download_rate);
                 auto prev = gLastStatus.find(taskId);
-                if (prev == gLastStatus.end() || prev->second != summary) {
+                double now = CFAbsoluteTimeGetCurrent();
+                auto prevTime = gLastStatusAt.find(taskId);
+                bool due = (prevTime == gLastStatusAt.end()) || (now - prevTime->second >= 2.0);
+                if ((prev == gLastStatus.end() || prev->second != summary) && due) {
                     gLastStatus[taskId] = summary;
+                    gLastStatusAt[taskId] = now;
                     BTLog([NSString stringWithFormat:@"[BT] 状态 taskId=%@ %s", tid, summary.c_str()]);
                 }
                 NSString *errText = @"";
@@ -275,8 +282,18 @@ static void (^_onLog)(NSString *) = nil;
             sp.set_bool(lt::settings_pack::enable_lsd, false);
             sp.set_bool(lt::settings_pack::enable_upnp, false);
             sp.set_bool(lt::settings_pack::enable_natpmp, false);
-            sp.set_bool(lt::settings_pack::enable_outgoing_utp, false);
-            sp.set_bool(lt::settings_pack::enable_incoming_utp, false);
+            // 速度优化：同时启用 TCP + uTP，向所有 tracker / tier 通告，放宽连接限制
+            sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
+            sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
+            sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
+            sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+            sp.set_int(lt::settings_pack::connections_limit, 400);
+            sp.set_int(lt::settings_pack::connection_speed, 100);
+            sp.set_int(lt::settings_pack::active_downloads, 3);
+            sp.set_int(lt::settings_pack::active_seeds, 2);
+            sp.set_int(lt::settings_pack::active_limit, 8);
+            sp.set_int(lt::settings_pack::peer_connect_timeout, 15);
+            sp.set_int(lt::settings_pack::handshake_timeout, 10);
             gSession = new lt::session(sp);
             BTLog(@"[BT] session 已创建（TCP+DHT，随机端口）");
             bt_schedule_next();
