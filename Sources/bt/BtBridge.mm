@@ -11,6 +11,7 @@
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/string_view.hpp>
+#include <libtorrent/peer_info.hpp>
 
 #include <cstdlib>
 #include <stdlib.h>
@@ -28,6 +29,7 @@ static std::map<std::string, lt::torrent_handle> gHandles;   // taskId -> handle
 static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 add_torrent_alert 绑定
 static std::map<std::string, std::string> gLastStatus;       // 状态变化日志节流
 static std::map<std::string, double> gLastStatusAt;          // 上次写状态日志的时间
+static std::map<std::string, double> gLastHealthAt;          // 上次写连接健康日志的时间
 static dispatch_queue_t gQueue = nullptr;
 
 static void BTLog(NSString *msg) {
@@ -124,6 +126,8 @@ static void bt_poll(void) {
                 if (lt::alert_cast<lt::dht_error_alert>(al)) { bt_alert_log("dht_error", al); }
                 if (lt::alert_cast<lt::tracker_error_alert>(al)) { bt_alert_log("tracker_error", al); }
                 if (lt::alert_cast<lt::tracker_reply_alert>(al)) { bt_alert_log("tracker_reply", al); }
+                if (lt::alert_cast<lt::portmap_alert>(al)) { bt_alert_log("portmap", al); }
+                if (lt::alert_cast<lt::portmap_error_alert>(al)) { bt_alert_log("portmap_error", al); }
                 if (auto *a = lt::alert_cast<lt::add_torrent_alert>(al)) {
                     if (a->error) {
                         BTLog([NSString stringWithFormat:@"[BT] add_torrent 错误: %s",
@@ -210,6 +214,32 @@ static void bt_poll(void) {
                     gLastStatusAt[taskId] = now;
                     BTLog([NSString stringWithFormat:@"[BT] 状态 taskId=%@ %s", tid, summary.c_str()]);
                 }
+
+                // 每 5 秒输出一次连接健康诊断
+                auto healthTime = gLastHealthAt.find(taskId);
+                if (healthTime == gLastHealthAt.end() || now - healthTime->second >= 5.0) {
+                    gLastHealthAt[taskId] = now;
+                    try {
+                        auto peers = handle.get_peer_info();
+                        int total = (int)peers.size();
+                        int connecting = 0, handshaking = 0, seeds = 0, choked = 0, unchoked = 0, utp = 0;
+                        long long downSum = 0;
+                        for (const auto &p : peers) {
+                            if (p.flags & lt::peer_info::connecting) { connecting++; continue; }
+                            if (p.flags & lt::peer_info::handshake) { handshaking++; continue; }
+                            if (p.flags & lt::peer_info::seed) { seeds++; }
+                            if (p.flags & lt::peer_info::remote_choked) { choked++; } else { unchoked++; }
+                            if (p.flags & lt::peer_info::utp_socket) { utp++; }
+                            downSum += p.down_speed;
+                        }
+                        BTLog([NSString stringWithFormat:
+                               @"[BT] 连接健康 taskId=%@ 总=%d 连接中=%d 握手=%d 已连=%d 种子=%d 被choke=%d 未choke=%d uTP=%d 下行=%lldKB/s",
+                               tid, total, connecting, handshaking,
+                               total - connecting - handshaking, seeds, choked, unchoked, utp, downSum / 1024]);
+                    } catch (...) {
+                        BTLog([NSString stringWithFormat:@"[BT] 连接健康 读取失败 taskId=%@", tid]);
+                    }
+                }
                 NSString *errText = @"";
                 if (st.errc) {
                     errText = [NSString stringWithUTF8String:st.errc.message().c_str()] ?: @"error";
@@ -273,27 +303,32 @@ static void (^_onLog)(NSString *) = nil;
             gSaveRoot = save;
             lt::settings_pack sp;
             sp.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
-            // 最小化配置：只开 TCP + DHT，先关掉 uTP/LSD/UPnP/NAT-PMP，监听随机高端口
-            int listenPort = 20000 + (int)(arc4random_uniform(20000));
-            std::string listenIface = "0.0.0.0:" + std::to_string(listenPort);
-            sp.set_str(lt::settings_pack::listen_interfaces, listenIface);
+            // 第 2 轮速度优化：
+            //   · 只走 TCP（关闭 uTP）
+            //   · 固定端口 6881 + 打开 UPnP/NAT-PMP，争取入站连接
+            //   · 强制协议加密（避开明文 BT 被网络限速/DPI 干扰）
+            //   · 连接参数回到保守值，避免瞬时半开连接冲击 NAT
+            const int listenPort = 6881;
+            sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + std::to_string(listenPort));
             BTLog([NSString stringWithFormat:@"[BT] 使用监听端口 %d", listenPort]);
             sp.set_bool(lt::settings_pack::enable_dht, true);
             sp.set_bool(lt::settings_pack::enable_lsd, false);
-            sp.set_bool(lt::settings_pack::enable_upnp, false);
-            sp.set_bool(lt::settings_pack::enable_natpmp, false);
-            // 速度优化：同时启用 TCP + uTP，向所有 tracker / tier 通告，放宽连接限制
-            sp.set_bool(lt::settings_pack::enable_outgoing_utp, true);
-            sp.set_bool(lt::settings_pack::enable_incoming_utp, true);
+            sp.set_bool(lt::settings_pack::enable_upnp, true);
+            sp.set_bool(lt::settings_pack::enable_natpmp, true);
+            sp.set_bool(lt::settings_pack::enable_outgoing_utp, false);
+            sp.set_bool(lt::settings_pack::enable_incoming_utp, false);
+            sp.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_forced);
+            sp.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_forced);
             sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
             sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
-            sp.set_int(lt::settings_pack::connections_limit, 400);
-            sp.set_int(lt::settings_pack::connection_speed, 100);
+            sp.set_int(lt::settings_pack::connections_limit, 200);
+            sp.set_int(lt::settings_pack::connection_speed, 30);
             sp.set_int(lt::settings_pack::active_downloads, 3);
             sp.set_int(lt::settings_pack::active_seeds, 2);
             sp.set_int(lt::settings_pack::active_limit, 8);
             sp.set_int(lt::settings_pack::peer_connect_timeout, 15);
             sp.set_int(lt::settings_pack::handshake_timeout, 10);
+            BTLog(@"[BT] 配置：TCP-only、固定端口 6881、UPnP/NAT-PMP 开、强制加密");
             gSession = new lt::session(sp);
             BTLog(@"[BT] session 已创建（TCP+DHT，随机端口）");
             bt_schedule_next();
