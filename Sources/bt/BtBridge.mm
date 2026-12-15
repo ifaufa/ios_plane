@@ -220,7 +220,8 @@ static void bt_poll(void) {
                 if (healthTime == gLastHealthAt.end() || now - healthTime->second >= 5.0) {
                     gLastHealthAt[taskId] = now;
                     try {
-                        auto peers = handle.get_peer_info();
+                        std::vector<lt::peer_info> peers;
+                        handle.get_peer_info(peers);
                         int total = (int)peers.size();
                         int connecting = 0, handshaking = 0, seeds = 0, choked = 0, unchoked = 0, utp = 0;
                         long long downSum = 0;
