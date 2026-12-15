@@ -13,16 +13,20 @@
 #include <libtorrent/string_view.hpp>
 
 #include <cstdlib>
+#include <stdlib.h>
 #include <exception>
 #include <map>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 // 全部 libtorrent 访问都在 gQueue 串行执行（不需要互斥锁）
 static lt::session *gSession = nullptr;
 static std::string gSaveRoot;
 static std::map<std::string, lt::torrent_handle> gHandles;   // taskId -> handle
 static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 add_torrent_alert 绑定
+static std::map<std::string, std::string> gLastStatus;       // 状态变化日志节流
 static dispatch_queue_t gQueue = nullptr;
 
 static void BTLog(NSString *msg) {
@@ -89,6 +93,13 @@ static void bt_schedule_next(void) {
     });
 }
 
+static void bt_alert_log(const char *name, lt::alert *a) {
+    if (!a) { return; }
+    std::string msg;
+    try { msg = a->message(); } catch (...) { msg = "?"; }
+    BTLog([NSString stringWithFormat:@"[BT] alert %s: %s", name, msg.c_str()]);
+}
+
 static void bt_poll(void) {
     @autoreleasepool {
         if (!gSession) { return; }
@@ -104,6 +115,12 @@ static void bt_poll(void) {
 
         for (lt::alert *al : alerts) {
             try {
+                if (lt::alert_cast<lt::listen_succeeded_alert>(al)) { bt_alert_log("listen_succeeded", al); }
+                if (lt::alert_cast<lt::listen_failed_alert>(al)) { bt_alert_log("listen_failed", al); }
+                if (lt::alert_cast<lt::dht_bootstrap_alert>(al)) { bt_alert_log("dht_bootstrap", al); }
+                if (lt::alert_cast<lt::dht_error_alert>(al)) { bt_alert_log("dht_error", al); }
+                if (lt::alert_cast<lt::tracker_error_alert>(al)) { bt_alert_log("tracker_error", al); }
+                if (lt::alert_cast<lt::tracker_reply_alert>(al)) { bt_alert_log("tracker_reply", al); }
                 if (auto *a = lt::alert_cast<lt::add_torrent_alert>(al)) {
                     if (a->error) {
                         BTLog([NSString stringWithFormat:@"[BT] add_torrent 错误: %s",
@@ -176,6 +193,16 @@ static void bt_poll(void) {
                 lt::torrent_status st = handle.status();
                 NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
                 NSString *name = [NSString stringWithUTF8String:bt_to_string(st.name).c_str()] ?: @"";
+                std::string summary = "state=" + std::to_string((int)st.state)
+                    + " peers=" + std::to_string((int)st.num_peers)
+                    + " dl=" + std::to_string((long long)st.total_wanted_done)
+                    + " total=" + std::to_string((long long)st.total_wanted)
+                    + " rate=" + std::to_string((long long)st.download_rate);
+                auto prev = gLastStatus.find(taskId);
+                if (prev == gLastStatus.end() || prev->second != summary) {
+                    gLastStatus[taskId] = summary;
+                    BTLog([NSString stringWithFormat:@"[BT] 状态 taskId=%@ %s", tid, summary.c_str()]);
+                }
                 NSString *errText = @"";
                 if (st.errc) {
                     errText = [NSString stringWithUTF8String:st.errc.message().c_str()] ?: @"error";
@@ -239,8 +266,11 @@ static void (^_onLog)(NSString *) = nil;
             gSaveRoot = save;
             lt::settings_pack sp;
             sp.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
-            // 最小化配置：只开 TCP + DHT，先关掉 uTP/LSD/UPnP/NAT-PMP，随机监听端口
-            sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:0");
+            // 最小化配置：只开 TCP + DHT，先关掉 uTP/LSD/UPnP/NAT-PMP，监听随机高端口
+            int listenPort = 20000 + (int)(arc4random_uniform(20000));
+            std::string listenIface = "0.0.0.0:" + std::to_string(listenPort);
+            sp.set_str(lt::settings_pack::listen_interfaces, listenIface);
+            BTLog([NSString stringWithFormat:@"[BT] 使用监听端口 %d", listenPort]);
             sp.set_bool(lt::settings_pack::enable_dht, true);
             sp.set_bool(lt::settings_pack::enable_lsd, false);
             sp.set_bool(lt::settings_pack::enable_upnp, false);
@@ -277,6 +307,7 @@ static void (^_onLog)(NSString *) = nil;
                 return;
             }
             atp.save_path = gSaveRoot + "/" + tid;
+            ::mkdir(atp.save_path.c_str(), 0755);
             BTLog(@"[BT] parse 成功");
             gPending.push_back(std::make_pair(tid, atp.info_hashes));
             gSession->async_add_torrent(atp);

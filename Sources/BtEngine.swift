@@ -60,9 +60,24 @@ final class BtEngine: ObservableObject {
 
     @discardableResult
     func add(magnet: String) -> String? {
-        let text = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.lowercased().hasPrefix("magnet:") else { return nil }
         ensureStarted()
+        // 纯 btih 磁力（没有 tr=）自动补公共 tracker，避免完全依赖 DHT
+        if !text.contains("tr=") {
+            let trackers = [
+                "udp://tracker.opentrackr.org:1337/announce",
+                "udp://open.stealth.si:80/announce",
+                "udp://tracker.openbittorrent.com:6969/announce",
+                "udp://tracker.torrent.eu.org:451/announce"
+            ]
+            for tracker in trackers {
+                if let encoded = tracker.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                    text += "&tr=" + encoded
+                }
+            }
+            DiagnosticsLog.write("[BT] 磁力未带 tracker，已自动补 " + String(trackers.count) + " 个公共 tracker")
+        }
         let id = UUID().uuidString
         tasks.insert(TaskState(id: id, magnet: text), at: 0)
         BtBridge.addMagnet(text, taskId: id)
@@ -105,16 +120,17 @@ final class BtEngine: ObservableObject {
         tasks[idx].rate = (status["rate"] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// libtorrent 2.0 的 state_t 从 1 开始：
+    /// 1 checking_files, 2 downloading_metadata, 3 downloading,
+    /// 4 finished, 5 seeding, 7 checking_resume_data
     func stateText(_ state: Int) -> String {
-
         switch state {
-        case 0: return "检查文件"
-        case 1: return "获取元数据"
-        case 2: return "下载中"
-        case 3: return "已完成"
-        case 4: return "做种中"
-        case 5: return "分配空间"
-        case 6: return "读取断点"
+        case 1: return "检查文件"
+        case 2: return "获取元数据"
+        case 3: return "下载中"
+        case 4: return "已完成"
+        case 5: return "做种中"
+        case 7: return "读取断点"
         default: return "状态 \(state)"
         }
     }
