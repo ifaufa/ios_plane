@@ -21,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ci-cache/bt
-          key: bt-lt2.0.16-boost1.87-p1
+          key: bt-lt2.0.16-boost1.87-p2
 
       - name: Prepare libtorrent (iOS arm64)
         run: bash scripts/prepare_bt.sh

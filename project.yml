@@ -49,3 +49,5 @@ targets:
         OTHER_LDFLAGS:
           - -ltorrent
           - -lz
+          - -framework
+          - SystemConfiguration

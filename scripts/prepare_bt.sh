@@ -69,13 +69,15 @@ export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -i
 export BT_DIR="$BT"
 
 compile_one() {
-  f="$1"; base=$(basename "$f" .cpp)
+  f="$1"
+  rel="${f#$BT_DIR/libtorrent-2.0.16/src/}"
+  base="$(echo "$rel" | sed 's|/|_|g; s|\.cpp$||')"
   xcrun --sdk iphoneos clang++ $CXXFLAGS -c "$f" -o "$BT_DIR/obj/$base.o" 2> "$BT_DIR/obj/$base.err" || echo "FAILED: $f"
 }
 export -f compile_one
 
 mkdir -p "$BT/obj" "$BT/out"
-ls "$BT/libtorrent-2.0.16/src"/*.cpp | xargs -P 6 -I{} bash -c 'compile_one "{}"'
+ls "$BT/libtorrent-2.0.16/src"/*.cpp "$BT/libtorrent-2.0.16/src/kademlia"/*.cpp "$BT/libtorrent-2.0.16/src/ed25519"/*.cpp | xargs -P 6 -I{} bash -c 'compile_one "{}"'
 FAILED=$(grep -l "error:" "$BT/obj"/*.err 2>/dev/null | wc -l | tr -d ' ')
 echo "failed files: $FAILED"
 if [ "$FAILED" != "0" ]; then
