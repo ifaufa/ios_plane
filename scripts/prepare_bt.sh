@@ -36,31 +36,52 @@ if [ ! -d "$BT/try_signal" ]; then
 fi
 
 # 4) 补丁：Xcode Clang 对 Boost.Variant 的 void ?: 推导更严格
+#   仅把「返回类型为 void」的包装函数改为显式 -> void 的 lambda；
+#   非 void 函数（read_some / write_some / local_endpoint / available 等）必须保留 return！
 python3 - <<'PY'
 import re, pathlib
 p = pathlib.Path("libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp")
 src = p.read_text()
 if "TORRENT_FWD_CALL_VOID" not in src:
-    src = src.replace(
-        "#define TORRENT_FWD_CALL(x) \\\n\treturn boost::apply_visitor([&](auto& s){ return s.x; }, *this)",
-        "#define TORRENT_FWD_CALL(x) \\\n\treturn boost::apply_visitor([&](auto& s){ return s.x; }, *this)\n\n#define TORRENT_FWD_CALL_VOID(x) \\\n\tboost::apply_visitor([&](auto& s) -> void { s.x; }, *this)"
-    )
+    old_macro = "#define TORRENT_FWD_CALL(x) \\\n\treturn boost::apply_visitor([&](auto& s){ return s.x; }, *this)"
+    new_macro = old_macro + "\n\n#define TORRENT_FWD_CALL_VOID(x) \\\n\tboost::apply_visitor([&](auto& s) -> void { s.x; }, *this)"
+    src = src.replace(old_macro, new_macro)
+
+    void_funcs = ["open", "close", "bind", "async_read_some", "async_write_some",
+                  "async_connect", "io_control", "set_option", "non_blocking", "get_option"]
+
     lines = src.splitlines()
     out = []
-    in_void = False
-    for line in lines:
-        if re.match(r"\s*void\s+\w+\s*\(", line):
-            in_void = True
-        if in_void and "TORRENT_FWD_CALL(" in line:
-            line = line.replace("TORRENT_FWD_CALL(", "TORRENT_FWD_CALL_VOID(")
-        if in_void and line.strip() == "}":
-            in_void = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        is_void_sig = any(re.match(r"void\s+" + fn + r"\s*\(", stripped) for fn in void_funcs)
+        if is_void_sig:
+            depth = 0
+            started = False
+            while i < len(lines):
+                l = lines[i]
+                if "TORRENT_FWD_CALL(" in l:
+                    l = l.replace("TORRENT_FWD_CALL(", "TORRENT_FWD_CALL_VOID(")
+                out.append(l)
+                depth += l.count("{") - l.count("}")
+                if "{" in l:
+                    started = True
+                i += 1
+                if started and depth == 0:
+                    break
+            continue
         out.append(line)
-    p.write_text("\n".join(out) + "\n")
-    print("patched polymorphic_socket.hpp")
+        i += 1
+
+    src = "\n".join(out) + "\n"
+    p.write_text(src)
+    print("patched polymorphic_socket.hpp (void functions only)")
 else:
     print("already patched")
 PY
+grep -n "TORRENT_FWD_CALL_VOID" libtorrent-2.0.16/include/libtorrent/aux_/polymorphic_socket.hpp | head -25
 
 # 5) 编译
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
