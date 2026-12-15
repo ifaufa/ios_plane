@@ -48,7 +48,7 @@ struct BtTestView: View {
                         }
                         if task.hasMetadata {
                             ForEach(task.files.prefix(10)) { file in
-                                HStack {
+                                HStack(spacing: 6) {
                                     Text(file.path)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -57,6 +57,16 @@ struct BtTestView: View {
                                     Text(Self.sizeText(file.size))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                    if Self.isMP4(file.path) {
+                                        Button("播放") {
+                                            toast = "正在缓冲首个片段…"
+                                            BtPlaybackCoordinator.shared.play(taskId: task.id,
+                                                                              fileIndex: file.id,
+                                                                              title: task.name)
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                    }
                                 }
                             }
                             if task.files.count > 10 {
@@ -116,5 +126,10 @@ struct BtTestView: View {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: value)
+    }
+
+    static func isMP4(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v")
     }
 }

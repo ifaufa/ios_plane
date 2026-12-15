@@ -10,6 +10,7 @@ final class BtEngine: ObservableObject {
         let id: Int
         let path: String
         let size: Int64
+        var offset: Int64 = 0
     }
 
     struct TaskState: Identifiable {
@@ -86,8 +87,32 @@ final class BtEngine: ObservableObject {
 
     func remove(id: String) {
         BtBridge.removeTask(id)
+        BtScheduler.shared.clear(taskId: id)
+        BtLayoutStore.shared.remove(taskId: id)
         tasks.removeAll { $0.id == id }
         DiagnosticsLog.write("[BT] 移除任务 " + id)
+    }
+
+    /// 从桥接读取文件布局（offset/pieceLength）并写入线程安全缓存 + 任务文件列表
+    private func refreshLayout(taskId: String) {
+        guard let dict = BtBridge.streamLayout(taskId) as? [String: Any],
+              let pieceLength = (dict["pieceLength"] as? NSNumber)?.int64Value,
+              pieceLength > 0,
+              let rows = dict["files"] as? [[String: Any]] else { return }
+        let layoutFiles: [BtLayout.File] = rows.compactMap { row in
+            guard let index = row["index"] as? Int else { return nil }
+            return BtLayout.File(index: index,
+                                 path: row["path"] as? String ?? "",
+                                 size: (row["size"] as? NSNumber)?.int64Value ?? 0,
+                                 offset: (row["offset"] as? NSNumber)?.int64Value ?? 0)
+        }
+        guard !layoutFiles.isEmpty else { return }
+        BtLayoutStore.shared.set(taskId: taskId,
+                                 layout: BtLayout(pieceLength: pieceLength, files: layoutFiles))
+        if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
+            tasks[idx].files = layoutFiles.map { FileInfo(id: $0.index, path: $0.path, size: $0.size, offset: $0.offset) }
+        }
+        DiagnosticsLog.write("[BT] 布局就绪 分片=\(pieceLength) 文件=\(layoutFiles.count)")
     }
 
     private func applyMetadata(taskId: String, name: String, rows: [[String: Any]]) {
@@ -100,6 +125,7 @@ final class BtEngine: ObservableObject {
                             path: row["path"] as? String ?? "",
                             size: (row["size"] as? NSNumber)?.int64Value ?? 0)
         }
+        refreshLayout(taskId: taskId)
         DiagnosticsLog.write("[BT] 元数据就绪 " + name + " 文件 " + String(tasks[idx].files.count) + " 个")
     }
 
@@ -112,6 +138,9 @@ final class BtEngine: ObservableObject {
         }
         if let v = status["name"] as? String, !v.isEmpty { tasks[idx].name = v }
         if let v = status["hasMetadata"] as? Bool { tasks[idx].hasMetadata = v }
+        if tasks[idx].hasMetadata, BtLayoutStore.shared.layout(taskId: taskId) == nil {
+            refreshLayout(taskId: taskId)
+        }
         if let v = status["state"] as? Int { tasks[idx].state = v }
         tasks[idx].total = (status["total"] as? NSNumber)?.int64Value ?? 0
         tasks[idx].downloaded = (status["downloaded"] as? NSNumber)?.int64Value ?? 0

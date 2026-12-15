@@ -12,11 +12,14 @@
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/string_view.hpp>
 #include <libtorrent/peer_info.hpp>
+#include <libtorrent/file_storage.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdlib.h>
 #include <exception>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
@@ -30,6 +33,7 @@ static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 
 static std::map<std::string, std::string> gLastStatus;       // 状态变化日志节流
 static std::map<std::string, double> gLastStatusAt;          // 上次写状态日志的时间
 static std::map<std::string, double> gLastHealthAt;          // 上次写连接健康日志的时间
+static std::map<std::string, std::set<int>> gDeadlines;      // 播放窗口：已设 deadline 的分片集合
 static dispatch_queue_t gQueue = nullptr;
 
 static void BTLog(NSString *msg) {
@@ -102,6 +106,8 @@ static void bt_alert_log(const char *name, lt::alert *a) {
     try { msg = a->message(); } catch (...) { msg = "?"; }
     // 过滤回环接口对 tracker 的必然"不可达"噪音
     if (std::string(name) == "tracker_error" && msg.find("127.0.0.1") != std::string::npos) { return; }
+    // 过滤 UDP socket 的 uTP 监听日志（已禁用 uTP，这条只是 UDP/DHT 共用 socket 的回显）
+    if (std::string(name) == "listen_succeeded" && msg.find("[uTP]") != std::string::npos) { return; }
     BTLog([NSString stringWithFormat:@"[BT] alert %s: %s", name, msg.c_str()]);
 }
 
@@ -323,7 +329,7 @@ static void (^_onLog)(NSString *) = nil;
             sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
             sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
             sp.set_int(lt::settings_pack::connections_limit, 200);
-            sp.set_int(lt::settings_pack::connection_speed, 30);
+            sp.set_int(lt::settings_pack::connection_speed, 50);
             sp.set_int(lt::settings_pack::active_downloads, 3);
             sp.set_int(lt::settings_pack::active_seeds, 2);
             sp.set_int(lt::settings_pack::active_limit, 8);
@@ -386,12 +392,144 @@ static void (^_onLog)(NSString *) = nil;
             for (auto iter = gPending.begin(); iter != gPending.end(); ++iter) {
                 if (iter->first == tid) { gPending.erase(iter); break; }
             }
+            gDeadlines.erase(tid);
+            gLastStatus.erase(tid);
+            gLastStatusAt.erase(tid);
+            gLastHealthAt.erase(tid);
             BTLog([NSString stringWithFormat:@"[BT] 移除任务 %@", taskId]);
         } catch (std::exception const &e) {
             BTLog([NSString stringWithFormat:@"[BT] remove 异常: %s", e.what()]);
         } catch (...) {
             BTLog(@"[BT] remove 未知异常");
         }
+    });
+}
+
+#pragma mark - 流式播放（Phase 0 第 3 步）
+
++ (nullable NSDictionary *)streamLayout:(NSString *)taskId {
+    bt_ensure_queue();
+    __block NSDictionary *result = nil;
+    dispatch_sync(gQueue, ^{
+        @autoreleasepool {
+            try {
+                std::string tid = taskId ? taskId.UTF8String : "";
+                auto it = gHandles.find(tid);
+                if (it == gHandles.end() || !it->second.is_valid()) { return; }
+                auto ti = it->second.torrent_file();
+                if (!ti) { return; }
+                auto fs = ti->files();
+                NSMutableArray *files = [NSMutableArray array];
+                for (int i = 0; i < fs.num_files(); i++) {
+                    [files addObject:@{
+                        @"index": @(i),
+                        @"path": [NSString stringWithUTF8String:fs.file_path(i).c_str()] ?: @"",
+                        @"size": @((long long)fs.file_size(i)),
+                        @"offset": @((long long)fs.file_offset(i))
+                    }];
+                }
+                result = @{ @"pieceLength": @(fs.piece_length()), @"files": files };
+            } catch (...) {
+                result = nil;
+            }
+        }
+    });
+    return result;
+}
+
++ (BOOL)rangeReady:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length {
+    bt_ensure_queue();
+    __block BOOL ready = NO;
+    dispatch_sync(gQueue, ^{
+        try {
+            std::string tid = taskId ? taskId.UTF8String : "";
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            auto ti = it->second.torrent_file();
+            if (!ti) { return; }
+            auto fs = ti->files();
+            if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
+            int64_t fileOffset = fs.file_offset(fileIndex);
+            int64_t fileSize = fs.file_size(fileIndex);
+            int64_t relStart = std::max<int64_t>(0, offset);
+            int64_t relEnd = std::min<int64_t>(fileSize, relStart + std::max<int64_t>(1, length));
+            if (relEnd <= relStart) { return; }
+            int64_t absStart = fileOffset + relStart;
+            int64_t absEnd = fileOffset + relEnd - 1;
+            int64_t pieceLen = fs.piece_length();
+            if (pieceLen <= 0) { return; }
+            int first = (int)(absStart / pieceLen);
+            int last = (int)(absEnd / pieceLen);
+            for (int p = first; p <= last; p++) {
+                if (!it->second.have_piece(lt::piece_index_t(p))) { return; }
+            }
+            ready = YES;
+        } catch (...) {
+            ready = NO;
+        }
+    });
+    return ready;
+}
+
++ (void)prioritizeRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            lt::torrent_handle handle = it->second;
+            auto ti = handle.torrent_file();
+            if (!ti) { return; }
+            auto fs = ti->files();
+            if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
+            int64_t fileOffset = fs.file_offset(fileIndex);
+            int64_t fileSize = fs.file_size(fileIndex);
+            int64_t relStart = std::max<int64_t>(0, offset);
+            int64_t relEnd = std::min<int64_t>(fileSize, relStart + std::max<int64_t>(1, length));
+            if (relEnd <= relStart) { return; }
+            int64_t absStart = fileOffset + relStart;
+            int64_t absEnd = fileOffset + relEnd - 1;
+            int64_t pieceLen = fs.piece_length();
+            if (pieceLen <= 0) { return; }
+            int first = (int)(absStart / pieceLen);
+            int last = (int)(absEnd / pieceLen);
+            std::set<int> next;
+            for (int p = first; p <= last; p++) { next.insert(p); }
+            auto &prev = gDeadlines[tid];
+            for (int p : prev) {
+                if (next.find(p) == next.end()) {
+                    handle.reset_piece_deadline(lt::piece_index_t(p));
+                }
+            }
+            for (int p : next) {
+                if (!handle.have_piece(lt::piece_index_t(p))) {
+                    handle.set_piece_deadline(lt::piece_index_t(p), 0);
+                }
+            }
+            gDeadlines[tid] = next;
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] prioritizeRange 异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] prioritizeRange 未知异常");
+        }
+    });
+}
+
++ (void)resetPriorities:(NSString *)taskId {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it != gHandles.end() && it->second.is_valid()) {
+                lt::torrent_handle handle = it->second;
+                for (int p : gDeadlines[tid]) {
+                    handle.reset_piece_deadline(lt::piece_index_t(p));
+                }
+            }
+            gDeadlines.erase(tid);
+        } catch (...) {}
     });
 }
 

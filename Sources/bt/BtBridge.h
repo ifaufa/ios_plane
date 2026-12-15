@@ -19,6 +19,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)addMagnet:(NSString *)magnet taskId:(NSString *)taskId;
 + (void)removeTask:(NSString *)taskId;
 
+/// 流式播放支持
+/// 布局：{ pieceLength: int, files: [{index, path, size, offset}] }（同步查询）
++ (nullable NSDictionary *)streamLayout:(NSString *)taskId;
+/// 某文件内 [offset, offset+length) 的分片是否全部就绪（同步查询）
++ (BOOL)rangeReady:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
+/// 把某文件内 [offset, offset+length) 标记为最高优先级（播放窗口）
++ (void)prioritizeRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
+/// 清除某任务的全部分片优先级
++ (void)resetPriorities:(NSString *)taskId;
+
 @end
 
 NS_ASSUME_NONNULL_END
