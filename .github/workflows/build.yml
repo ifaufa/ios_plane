@@ -21,10 +21,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ci-cache/bt
-          key: bt-lt2.0.16-boost1.87-p3
+          key: bt-lt2.0.16-boost1.87-p4
 
       - name: Prepare libtorrent (iOS arm64)
         run: bash scripts/prepare_bt.sh
+
+      - name: Upload BT debug symbols
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bt-debug-symbols
+          path: .ci-cache/bt/libtorrent.a
+          if-no-files-found: ignore
 
       - name: Generate project
         run: xcodegen

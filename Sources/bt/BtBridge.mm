@@ -9,34 +9,45 @@
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/alert.hpp>
 #include <libtorrent/alert_types.hpp>
-#include <libtorrent/string_view.hpp>
 #include <libtorrent/error_code.hpp>
+#include <libtorrent/string_view.hpp>
 
+#include <cstdlib>
+#include <exception>
 #include <map>
 #include <string>
-#include <mutex>
 #include <vector>
 
+// 全部 libtorrent 访问都在 gQueue 串行执行（不需要互斥锁）
 static lt::session *gSession = nullptr;
 static std::string gSaveRoot;
 static std::map<std::string, lt::torrent_handle> gHandles;   // taskId -> handle
-static std::mutex gMutex;
+static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 add_torrent_alert 绑定
 static dispatch_queue_t gQueue = nullptr;
-static BOOL gLoopScheduled = NO;
 
-template <typename T>
-static std::string bt_to_string(const T &v) {
-    return std::string(v.data(), v.size());
+static void BTLog(NSString *msg) {
+    if (!msg) { return; }
+    void (^block)(NSString *) = BtBridge.onLog;
+    if (block) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block(msg);
+        });
+    } else {
+        NSLog(@"%@", msg);
+    }
 }
 
-static void bt_poll(void);
+static void bt_ensure_queue(void) {
+    if (!gQueue) {
+        gQueue = dispatch_queue_create("bt.bridge", DISPATCH_QUEUE_SERIAL);
+    }
+}
 
-static void bt_schedule_poll(void) {
-    if (gLoopScheduled) { return; }
-    gLoopScheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), gQueue, ^{
-        bt_poll();
-    });
+static std::string bt_to_string(const lt::string_view &v) {
+    return std::string(v.data(), v.size());
+}
+static std::string bt_to_string(const std::string &v) {
+    return v;
 }
 
 static std::string bt_task_for_handle(const lt::torrent_handle &h) {
@@ -46,23 +57,75 @@ static std::string bt_task_for_handle(const lt::torrent_handle &h) {
     return std::string();
 }
 
+/// 把 pending 里未绑定的任务，与 session 当前的 torrent 列表按 info_hash 对齐
+static void bt_resolve_pending(void) {
+    if (!gSession || gPending.empty()) { return; }
+    try {
+        auto all = gSession->get_torrents();
+        for (auto &h : all) {
+            if (bt_task_for_handle(h).empty() == false) { continue; }
+            for (auto it = gPending.begin(); it != gPending.end(); ++it) {
+                if (h.info_hashes() == it->second) {
+                    gHandles[it->first] = h;
+                    BTLog([NSString stringWithFormat:@"[BT] 绑定 handle 成功 taskId=%@",
+                           [NSString stringWithUTF8String:it->first.c_str()]]);
+                    gPending.erase(it);
+                    break;
+                }
+            }
+        }
+    } catch (std::exception const &e) {
+        BTLog([NSString stringWithFormat:@"[BT] resolve 异常: %s", e.what()]);
+    } catch (...) {
+        BTLog(@"[BT] resolve 未知异常");
+    }
+}
+
+static void bt_poll(void);
+
+static void bt_schedule_next(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), gQueue, ^{
+        bt_poll();
+    });
+}
+
 static void bt_poll(void) {
     @autoreleasepool {
+        if (!gSession) { return; }
+
         std::vector<lt::alert *> alerts;
-        {
-            std::lock_guard<std::mutex> lock(gMutex);
-            if (!gSession) { gLoopScheduled = NO; return; }
+        try {
             gSession->pop_alerts(&alerts);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] pop_alerts 异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] pop_alerts 未知异常");
         }
+
         for (lt::alert *al : alerts) {
-            if (auto *m = lt::alert_cast<lt::metadata_received_alert>(al)) {
-                std::string taskId;
-                NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
-                NSString *name = @"";
-                {
-                    std::lock_guard<std::mutex> lock(gMutex);
-                    taskId = bt_task_for_handle(m->handle);
+            try {
+                if (auto *a = lt::alert_cast<lt::add_torrent_alert>(al)) {
+                    if (a->error) {
+                        BTLog([NSString stringWithFormat:@"[BT] add_torrent 错误: %s",
+                               a->error.message().c_str()]);
+                    } else if (bt_task_for_handle(a->handle).empty()) {
+                        // 按 info_hash 匹配 pending
+                        for (auto it = gPending.begin(); it != gPending.end(); ++it) {
+                            if (a->handle.info_hashes() == it->second) {
+                                gHandles[it->first] = a->handle;
+                                BTLog([NSString stringWithFormat:@"[BT] 绑定 handle 成功 taskId=%@",
+                                       [NSString stringWithUTF8String:it->first.c_str()]]);
+                                gPending.erase(it);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (auto *m = lt::alert_cast<lt::metadata_received_alert>(al)) {
+                    std::string taskId = bt_task_for_handle(m->handle);
                     if (taskId.empty()) { continue; }
+                    NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
+                    NSString *name = @"";
                     auto ti = m->handle.torrent_file();
                     if (ti) {
                         name = [NSString stringWithUTF8String:bt_to_string(ti->name()).c_str()] ?: @"";
@@ -75,79 +138,72 @@ static void bt_poll(void) {
                             }];
                         }
                     }
+                    NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
+                    void (^block)(NSString *, NSString *, NSArray<NSDictionary *> *) = BtBridge.onMetadata;
+                    if (block) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            block(tid, name, files);
+                        });
+                    }
                 }
-                NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
-                void (^block)(NSString *, NSString *, NSArray<NSDictionary *> *) = BtBridge.onMetadata;
-                if (block) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        block(tid, name, files);
-                    });
+                if (auto *e = lt::alert_cast<lt::torrent_error_alert>(al)) {
+                    std::string taskId = bt_task_for_handle(e->handle);
+                    if (taskId.empty()) { continue; }
+                    NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
+                    NSString *msg = [NSString stringWithUTF8String:e->error.message().c_str()] ?: @"error";
+                    void (^block)(NSString *, NSDictionary *) = BtBridge.onStatus;
+                    if (block) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            block(tid, @{ @"error": msg });
+                        });
+                    }
                 }
+            } catch (std::exception const &e) {
+                BTLog([NSString stringWithFormat:@"[BT] alert 处理异常: %s", e.what()]);
+            } catch (...) {
+                BTLog(@"[BT] alert 处理未知异常");
             }
-            if (auto *e = lt::alert_cast<lt::torrent_error_alert>(al)) {
-                std::string taskId;
-                {
-                    std::lock_guard<std::mutex> lock(gMutex);
-                    taskId = bt_task_for_handle(e->handle);
-                }
-                if (taskId.empty()) { continue; }
+        }
+
+        bt_resolve_pending();
+
+        std::map<std::string, lt::torrent_handle> handlesCopy = gHandles;
+        for (auto &pair : handlesCopy) {
+            try {
+                const std::string &taskId = pair.first;
+                lt::torrent_handle handle = pair.second;
+                if (!handle.is_valid()) { continue; }
+                lt::torrent_status st = handle.status();
                 NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
-                NSString *msg = [NSString stringWithUTF8String:e->error.message().c_str()] ?: @"error";
+                NSString *name = [NSString stringWithUTF8String:bt_to_string(st.name).c_str()] ?: @"";
+                NSString *errText = @"";
+                if (st.errc) {
+                    errText = [NSString stringWithUTF8String:st.errc.message().c_str()] ?: @"error";
+                }
+                NSDictionary *dict = @{
+                    @"name": name,
+                    @"hasMetadata": @(st.has_metadata),
+                    @"state": @((int)st.state),
+                    @"total": @((long long)st.total_wanted),
+                    @"downloaded": @((long long)st.total_wanted_done),
+                    @"peers": @(st.num_peers),
+                    @"rate": @((long long)st.download_rate),
+                    @"error": errText
+                };
                 void (^block)(NSString *, NSDictionary *) = BtBridge.onStatus;
                 if (block) {
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        block(tid, @{ @"error": msg });
+                        block(tid, dict);
                     });
                 }
+            } catch (std::exception const &e) {
+                BTLog([NSString stringWithFormat:@"[BT] status 异常: %s", e.what()]);
+            } catch (...) {
+                BTLog(@"[BT] status 未知异常");
             }
         }
 
-        // 找回尚未登记的 handle（async_add_torrent 是异步的）
-        if (gSession) {
-            auto all = gSession->get_torrents();
-            std::lock_guard<std::mutex> lock(gMutex);
-            for (auto &h : all) {
-                bool known = false;
-                for (auto &pair : gHandles) {
-                    if (pair.second == h) { known = true; break; }
-                }
-                if (known) { continue; }
-                // 用名称+info_hash 无法直接反查；在 add 时已绑定 info_hash，
-                // 这里通过名称匹配兜底（Phase 0 仅限测试）
-                (void)h;
-            }
-        }
-
-        // 周期性推送状态
-        std::map<std::string, lt::torrent_handle> handlesCopy;
-        {
-            std::lock_guard<std::mutex> lock(gMutex);
-            handlesCopy = gHandles;
-        }
-        for (auto &pair : handlesCopy) {
-            const std::string &taskId = pair.first;
-            lt::torrent_handle handle = pair.second;
-            if (!handle.is_valid()) { continue; }
-            lt::torrent_status st = handle.status();
-            NSString *tid = [NSString stringWithUTF8String:taskId.c_str()];
-            NSDictionary *dict = @{
-                @"name": [NSString stringWithUTF8String:bt_to_string(st.name).c_str()] ?: @"",
-                @"hasMetadata": @(st.has_metadata),
-                @"state": @((int)st.state),
-                @"total": @((long long)st.total_wanted),
-                @"downloaded": @((long long)st.total_wanted_done),
-                @"peers": @(st.num_peers),
-                @"rate": @((long long)st.download_rate),
-                @"error": @""
-            };
-            void (^block)(NSString *, NSDictionary *) = BtBridge.onStatus;
-            if (block) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    block(tid, dict);
-                });
-            }
-        }
-        bt_schedule_poll();
+        bt_schedule_next();   // 每轮都重新调度（原实现只跑了一次）
     }
 }
 
@@ -155,77 +211,102 @@ static void bt_poll(void) {
 
 static void (^_onMetadata)(NSString *, NSString *, NSArray<NSDictionary *> *) = nil;
 static void (^_onStatus)(NSString *, NSDictionary *) = nil;
+static void (^_onLog)(NSString *) = nil;
 
-+ (void (^)(NSString *, NSString *, NSArray<NSDictionary *> *))onMetadata {
-    return _onMetadata;
-}
-
-+ (void)setOnMetadata:(void (^)(NSString *, NSString *, NSArray<NSDictionary *> *))block {
-    _onMetadata = [block copy];
-}
-
-+ (void (^)(NSString *, NSDictionary *))onStatus {
-    return _onStatus;
-}
-
-+ (void)setOnStatus:(void (^)(NSString *, NSDictionary *))block {
-    _onStatus = [block copy];
-}
++ (void (^)(NSString *, NSString *, NSArray<NSDictionary *> *))onMetadata { return _onMetadata; }
++ (void)setOnMetadata:(void (^)(NSString *, NSString *, NSArray<NSDictionary *> *))block { _onMetadata = [block copy]; }
++ (void (^)(NSString *, NSDictionary *))onStatus { return _onStatus; }
++ (void)setOnStatus:(void (^)(NSString *, NSDictionary *))block { _onStatus = [block copy]; }
++ (void (^)(NSString *))onLog { return _onLog; }
++ (void)setOnLog:(void (^)(NSString *))block { _onLog = [block copy]; }
 
 + (void)startWithSaveRoot:(NSString *)root {
-    if (!gQueue) { gQueue = dispatch_queue_create("bt.bridge", DISPATCH_QUEUE_SERIAL); }
+    bt_ensure_queue();
+
+    static BOOL installedTerminate = NO;
+    if (!installedTerminate) {
+        installedTerminate = YES;
+        std::set_terminate([]() {
+            NSLog(@"[BT] std::terminate (C++ 未捕获异常)");
+            std::abort();
+        });
+    }
+
     std::string save = root.UTF8String;
     dispatch_async(gQueue, ^{
-        std::lock_guard<std::mutex> lock(gMutex);
         if (gSession) { return; }
-        gSaveRoot = save;
-        lt::settings_pack sp;
-        sp.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
-        sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:6881");
-        sp.set_bool(lt::settings_pack::enable_dht, true);
-        sp.set_bool(lt::settings_pack::enable_lsd, true);
-        sp.set_bool(lt::settings_pack::enable_upnp, true);
-        sp.set_bool(lt::settings_pack::enable_natpmp, true);
-        gSession = new lt::session(sp);
-        bt_schedule_poll();
+        try {
+            gSaveRoot = save;
+            lt::settings_pack sp;
+            sp.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
+            // 最小化配置：只开 TCP + DHT，先关掉 uTP/LSD/UPnP/NAT-PMP，随机监听端口
+            sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:0");
+            sp.set_bool(lt::settings_pack::enable_dht, true);
+            sp.set_bool(lt::settings_pack::enable_lsd, false);
+            sp.set_bool(lt::settings_pack::enable_upnp, false);
+            sp.set_bool(lt::settings_pack::enable_natpmp, false);
+            sp.set_bool(lt::settings_pack::enable_outgoing_utp, false);
+            sp.set_bool(lt::settings_pack::enable_incoming_utp, false);
+            gSession = new lt::session(sp);
+            BTLog(@"[BT] session 已创建（TCP+DHT，随机端口）");
+            bt_schedule_next();
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] start 异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] start 未知异常");
+        }
     });
 }
 
 + (void)addMagnet:(NSString *)magnet taskId:(NSString *)taskId {
-    if (!gQueue) { gQueue = dispatch_queue_create("bt.bridge", DISPATCH_QUEUE_SERIAL); }
-    std::string uri = magnet.UTF8String;
-    std::string tid = taskId.UTF8String;
+    bt_ensure_queue();
+    std::string uri = magnet ? magnet.UTF8String : "";
+    std::string tid = taskId ? taskId.UTF8String : "";
     dispatch_async(gQueue, ^{
-        std::lock_guard<std::mutex> lock(gMutex);
-        if (!gSession) { return; }
-        lt::error_code ec;
-        lt::add_torrent_params atp = lt::parse_magnet_uri(uri, ec);
-        if (ec) { return; }
-        atp.save_path = gSaveRoot + "/" + tid;
-        gSession->async_add_torrent(atp);
-        // 立即尝试取 handle（通常异步注册完成后就能拿到）
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), gQueue, ^{
-            std::lock_guard<std::mutex> lk(gMutex);
-            if (!gSession) { return; }
-            for (auto &h : gSession->get_torrents()) {
-                if (h.info_hashes() == atp.info_hashes) {
-                    gHandles[tid] = h;
-                    break;
-                }
+        if (!gSession) {
+            BTLog(@"[BT] addMagnet 失败：session 未创建");
+            return;
+        }
+        try {
+            BTLog([NSString stringWithFormat:@"[BT] addMagnet 开始 taskId=%@",
+                   [NSString stringWithUTF8String:tid.c_str()]]);
+            lt::error_code ec;
+            lt::add_torrent_params atp = lt::parse_magnet_uri(uri, ec);
+            if (ec) {
+                BTLog([NSString stringWithFormat:@"[BT] parse 失败: %s", ec.message().c_str()]);
+                return;
             }
-        });
+            atp.save_path = gSaveRoot + "/" + tid;
+            BTLog(@"[BT] parse 成功");
+            gPending.push_back(std::make_pair(tid, atp.info_hashes));
+            gSession->async_add_torrent(atp);
+            BTLog(@"[BT] async_add 完成");
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] addMagnet 异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] addMagnet 未知异常");
+        }
     });
 }
 
 + (void)removeTask:(NSString *)taskId {
-    if (!gQueue) { gQueue = dispatch_queue_create("bt.bridge", DISPATCH_QUEUE_SERIAL); }
-    std::string tid = taskId.UTF8String;
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
     dispatch_async(gQueue, ^{
-        std::lock_guard<std::mutex> lock(gMutex);
-        auto it = gHandles.find(tid);
-        if (it != gHandles.end() && gSession) {
-            gSession->remove_torrent(it->second);
-            gHandles.erase(it);
+        try {
+            auto it = gHandles.find(tid);
+            if (it != gHandles.end() && gSession) {
+                gSession->remove_torrent(it->second);
+                gHandles.erase(it);
+            }
+            for (auto iter = gPending.begin(); iter != gPending.end(); ++iter) {
+                if (iter->first == tid) { gPending.erase(iter); break; }
+            }
+            BTLog([NSString stringWithFormat:@"[BT] 移除任务 %@", taskId]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] remove 异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] remove 未知异常");
         }
     });
 }

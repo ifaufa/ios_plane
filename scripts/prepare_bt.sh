@@ -65,7 +65,7 @@ PY
 # 5) 编译
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 TS_INC="$(dirname "$(find "$BT/try_signal" -name 'try_signal.hpp' | head -1)")"
-export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I $BT/libtorrent-2.0.16/include -I $BT/libtorrent-2.0.16/src -I $BT/boost_1_87_0 -I $BT/try_signal/include -I $TS_INC -DTORRENT_DISABLE_LOGGING -Wno-deprecated-declarations"
+export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O2 -DNDEBUG -fPIC -gline-tables-only -isysroot $SDK -I $BT/libtorrent-2.0.16/include -I $BT/libtorrent-2.0.16/src -I $BT/boost_1_87_0 -I $BT/try_signal/include -I $TS_INC -DTORRENT_DISABLE_LOGGING=1 -DTORRENT_USE_ASSERTS=0 -DTORRENT_USE_INVARIANT_CHECKS=0 -Wno-deprecated-declarations"
 export BT_DIR="$BT"
 
 compile_one() {

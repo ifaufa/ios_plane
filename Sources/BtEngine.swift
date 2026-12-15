@@ -34,10 +34,14 @@ final class BtEngine: ObservableObject {
     func ensureStarted() {
         guard !started else { return }
         started = true
+        NSSetUncaughtExceptionHandler(btUncaughtExceptionHandler)
         let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("BtCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
+        BtBridge.onLog = { message in
+            DiagnosticsLog.write(message)
+        }
         BtBridge.onMetadata = { [weak self] taskId, name, files in
             let rows = files.compactMap { $0 as? [String: Any] }
             Task { @MainActor in
@@ -102,6 +106,7 @@ final class BtEngine: ObservableObject {
     }
 
     func stateText(_ state: Int) -> String {
+
         switch state {
         case 0: return "检查文件"
         case 1: return "获取元数据"
