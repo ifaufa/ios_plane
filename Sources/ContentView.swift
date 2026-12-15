@@ -1676,6 +1676,11 @@ struct EngineSettingsView: View {
                             }
                         }
                     }
+                    NavigationLink {
+                        BtTestView()
+                    } label: {
+                        Label("磁力（BT）测试", systemImage: "arrow.down.circle")
+                    }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     NavigationLink("字幕管理") {
                         SubtitleManagerView()

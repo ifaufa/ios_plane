@@ -17,6 +17,15 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
 
+      - name: Cache libtorrent (BT engine)
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/bt
+          key: bt-lt2.0.16-boost1.87-p1
+
+      - name: Prepare libtorrent (iOS arm64)
+        run: bash scripts/prepare_bt.sh
+
       - name: Generate project
         run: xcodegen
 

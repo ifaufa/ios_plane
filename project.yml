@@ -36,3 +36,16 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: Support/PlaneM3U8-Bridging-Header.h
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) TORRENT_DISABLE_LOGGING=1"
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/.ci-cache/bt/libtorrent-2.0.16/include
+          - $(SRCROOT)/.ci-cache/bt/boost_1_87_0
+          - $(SRCROOT)/.ci-cache/bt/try_signal/include
+          - $(SRCROOT)/.ci-cache/bt/try_signal
+        LIBRARY_SEARCH_PATHS:
+          - $(SRCROOT)/.ci-cache/bt
+        OTHER_LDFLAGS:
+          - -ltorrent
+          - -lz
