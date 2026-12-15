@@ -61,7 +61,7 @@ final class BtEngine: ObservableObject {
         ensureStarted()
         let id = UUID().uuidString
         tasks.insert(TaskState(id: id, magnet: text), at: 0)
-        BtBridge.add(magnet: text, taskId: id)
+        BtBridge.addMagnet(text, taskId: id)
         DiagnosticsLog.write("[BT] 添加磁力 " + String(text.prefix(80)))
         return id
     }
