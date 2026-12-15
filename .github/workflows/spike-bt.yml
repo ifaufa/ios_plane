@@ -16,7 +16,7 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
 
-      - name: Fetch Boost headers + libtorrent source
+      - name: Fetch Boost headers + libtorrent source + try_signal
         run: |
           mkdir -p spike && cd spike
           if [ ! -d boost_1_87_0 ]; then
@@ -24,7 +24,7 @@ jobs:
             tar xjf boost.tar.bz2 boost_1_87_0/boost
           fi
           LT=""
-          for v in 2.0.11 2.0.10 2.0.9; do
+          for v in 2.0.16 2.0.12 2.0.11; do
             if curl -sL -o lt.tar.gz "https://github.com/arvidn/libtorrent/archive/refs/tags/v${v}.tar.gz"; then
               if tar tzf lt.tar.gz >/dev/null 2>&1; then
                 tar xzf lt.tar.gz
@@ -35,7 +35,10 @@ jobs:
           done
           echo "LT=$LT"
           ls -d boost_1_87_0 "$LT"
-          find "$LT" -name 'try_signal.hpp'
+          if [ ! -d try_signal ]; then
+            git clone --depth 1 https://github.com/arvidn/try_signal.git try_signal
+          fi
+          find try_signal -name '*.hpp' | head -10
           echo "LT=$LT" >> $GITHUB_ENV
 
       - name: Compile libtorrent for iOS arm64 (parallel, no openssl)
@@ -43,7 +46,9 @@ jobs:
           cd spike
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p obj out
-          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I $LT/include -I $LT/src -I boost_1_87_0 -DTORRENT_DISABLE_LOGGING -Wno-deprecated-declarations"
+          TS_INC="$(dirname "$(find try_signal -name 'try_signal.hpp' | head -1)")"
+          echo "TS_INC=$TS_INC"
+          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I $LT/include -I $LT/src -I boost_1_87_0 -I try_signal/include -I $TS_INC -DTORRENT_DISABLE_LOGGING -Wno-deprecated-declarations"
           export LT_DIR="$LT"
           compile_one() {
             f="$1"; base=$(basename "$f" .cpp)
