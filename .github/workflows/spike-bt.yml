@@ -19,25 +19,32 @@ jobs:
       - name: Fetch Boost headers + libtorrent source
         run: |
           mkdir -p spike && cd spike
-          if [ ! -d boost_1_84_0 ]; then
-            curl -sL -o boost.tar.bz2 https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2
-            tar xjf boost.tar.bz2 boost_1_84_0/boost
+          if [ ! -d boost_1_87_0 ]; then
+            curl -sL -o boost.tar.bz2 https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.bz2
+            tar xjf boost.tar.bz2 boost_1_87_0/boost
           fi
-          if [ ! -d libtorrent-2.0.9 ]; then
-            curl -sL -o lt.tar.gz https://github.com/arvidn/libtorrent/archive/refs/tags/v2.0.9.tar.gz
-            tar xzf lt.tar.gz
-          fi
-          ls -d boost_1_84_0 libtorrent-2.0.9
-          grep -n "TORRENT_USE_OPENSSL" libtorrent-2.0.9/include/libtorrent/ssl.hpp | head -10
-          head -40 libtorrent-2.0.9/include/libtorrent/ssl.hpp
+          LT=""
+          for v in 2.0.11 2.0.10 2.0.9; do
+            if curl -sL -o lt.tar.gz "https://github.com/arvidn/libtorrent/archive/refs/tags/v${v}.tar.gz"; then
+              if tar tzf lt.tar.gz >/dev/null 2>&1; then
+                tar xzf lt.tar.gz
+                LT="libtorrent-${v}"
+                break
+              fi
+            fi
+          done
+          echo "LT=$LT"
+          ls -d boost_1_87_0 "$LT"
+          find "$LT" -name 'try_signal.hpp'
+          echo "LT=$LT" >> $GITHUB_ENV
 
       - name: Compile libtorrent for iOS arm64 (parallel, no openssl)
         run: |
           cd spike
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p obj out
-          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I libtorrent-2.0.9/include -I libtorrent-2.0.9/src -I boost_1_84_0 -DTORRENT_DISABLE_LOGGING"
-          export LT_DIR=libtorrent-2.0.9
+          export CXXFLAGS="-arch arm64 -miphoneos-version-min=13.0 -std=c++17 -O1 -fPIC -isysroot $SDK -I $LT/include -I $LT/src -I boost_1_87_0 -DTORRENT_DISABLE_LOGGING -Wno-deprecated-declarations"
+          export LT_DIR="$LT"
           compile_one() {
             f="$1"; base=$(basename "$f" .cpp)
             xcrun --sdk iphoneos clang++ $CXXFLAGS -c "$f" -o "obj/$base.o" 2> "obj/$base.err" || echo "FAILED: $f"
@@ -47,14 +54,11 @@ jobs:
           set +e
           ls $LT_DIR/src/*.cpp | xargs -P 6 -I{} bash -c 'compile_one "{}"'
           echo "objects: $(ls obj/*.o 2>/dev/null | wc -l)"
-          if [ "$(ls obj/*.o 2>/dev/null | wc -l)" -gt 0 ] && [ -z "$(ls obj/*.o | head -1 >/dev/null; grep -l . obj/*.err 2>/dev/null | head -1)" ]; then
-            echo "ALL_OK"
-          fi
           echo "--- error summary ---"
-          grep -h "error:" obj/*.err 2>/dev/null | sed 's/^.*error: //' | sort | uniq -c | sort -rn | head -30
-          echo "--- failed count ---"
-          grep -l "error:" obj/*.err 2>/dev/null | wc -l
-          if [ -z "$(grep -l "error:" obj/*.err 2>/dev/null)" ]; then
+          grep -h "error:" obj/*.err 2>/dev/null | sed 's/^.*error: //' | sort | uniq -c | sort -rn | head -20
+          FAILED=$(grep -l "error:" obj/*.err 2>/dev/null | wc -l | tr -d ' ')
+          echo "--- failed count: $FAILED ---"
+          if [ "$FAILED" = "0" ]; then
             ar rcs out/libtorrent.a obj/*.o
             ls -lh out/libtorrent.a
             echo "SPIKE_OK"
