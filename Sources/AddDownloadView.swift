@@ -64,7 +64,7 @@ struct AddDownloadView: View {
     }
 
     private var magnetSection: some View {
-        Section("磁力链接") {
+        Section {
             Text("检测到 \(magnetLines.count) 个磁力链接")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -79,6 +79,8 @@ struct AddDownloadView: View {
                 text = ""
             }
             .disabled(magnetLines.isEmpty)
+        } header: {
+            Text("磁力链接")
         } footer: {
             Text("磁力任务会先获取元数据，再选择文件下载/边下边播（详见 设置 → 磁力下载（BT））。")
         }
