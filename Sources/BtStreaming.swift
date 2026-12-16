@@ -294,7 +294,7 @@ final class BtStreamServer {
                 if waited > 1.0, lastLogAt == nil {
                     lastLogAt = Date()
                     DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
-                } else if let lastLogAt, Date().timeIntervalSince(lastLogAt) >= 5.0 {
+                } else if let lastAt = lastLogAt, Date().timeIntervalSince(lastAt) >= 5.0 {
                     lastLogAt = Date()
                     DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
                 }
