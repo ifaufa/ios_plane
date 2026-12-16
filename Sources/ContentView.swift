@@ -469,15 +469,11 @@ struct ContentView: View {
             .sheet(item: $shareItem) { item in
                 ShareSheet(items: [item.url])
             }
-            .modifier(FullscreenPresenterModifier(playback: playback, dismissModals: {
-                showEngineSettings = false
-                showHeaders = false
-                showDiagnostics = false
-                showBrowser = false
-                showAdd = false
-            }))
+            .fullScreenCover(isPresented: $playback.isFullscreen) {
+                PlayerView(store: playback)
+            }
             .overlay(alignment: .topLeading) {
-                if playback.isActive, !playback.isFullscreen, !playback.pendingFullscreen {
+                if playback.isActive, !playback.isFullscreen {
                     MiniPlayerWindow(store: playback)
                 }
             }
@@ -1681,7 +1677,9 @@ struct EngineSettingsView: View {
                         }
                     }
                     NavigationLink {
-                        BtTestView()
+                        BtTestView(onRequestClose: {
+                            dismiss()
+                        })
                     } label: {
                         Label("磁力（BT）测试", systemImage: "arrow.down.circle")
                     }

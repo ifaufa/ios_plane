@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Phase 0 验证页：加磁力 → 看元数据/进度/文件列表
 struct BtTestView: View {
+    var onRequestClose: (() -> Void)? = nil
     @StateObject private var engine = BtEngine.shared
     @State private var magnet = ""
     @State private var toast: String?
@@ -60,9 +61,19 @@ struct BtTestView: View {
                                     if Self.isMP4(file.path) {
                                         Button("播放") {
                                             toast = "正在缓冲首个片段…"
-                                            BtPlaybackCoordinator.shared.play(taskId: task.id,
-                                                                              fileIndex: file.id,
-                                                                              title: task.name)
+                                            // 播放器全屏挂在根视图；测试页在“设置”sheet 内，
+                                            // 必须先关闭该 sheet，否则 fullScreenCover 无法呈现（只有声音没画面）
+                                            onRequestClose?()
+                                            let tid = task.id
+                                            let fid = file.id
+                                            let name = task.name
+                                            DiagnosticsLog.write("[BT流] 关闭设置弹层，准备播放 文件=\(fid)")
+                                            Task { @MainActor in
+                                                try? await Task.sleep(nanoseconds: 500_000_000)
+                                                BtPlaybackCoordinator.shared.play(taskId: tid,
+                                                                                  fileIndex: fid,
+                                                                                  title: name)
+                                            }
                                         }
                                         .font(.caption2.weight(.semibold))
                                         .buttonStyle(.bordered)
