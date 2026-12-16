@@ -139,8 +139,9 @@ final class BtPlaybackCoordinator: ObservableObject {
                                  fileSize: file.size,
                                  createdAt: Date(),
                                  lastPosition: nil)
-            DiagnosticsLog.write("[BT流] 开始播放 URL=\(url.absoluteString) 端口=\(port)")
+            DiagnosticsLog.write("[BT流] 开始播放 URL=\(url.absoluteString) 端口=\(port) 文件=\(file.path)")
             BtEngine.shared.markPlayed(taskId: taskId)
+            BtScheduler.shared.clear(taskId: taskId)
             PlaybackStore.shared.open(video: item, url: url)
             PlaybackStore.shared.enterFullscreen()
         } catch {
@@ -205,7 +206,9 @@ final class BtPlaybackCoordinator: ObservableObject {
             return
         }
         let key = Self.key(taskId, fileIndex)
+        let prepareStart = Date()
         DiagnosticsLog.write("[BT流] 开始准备 文件=\(file.path) 大小=\(fileSize) 静默=\(silent)")
+        var moovNote = ""
 
         // 1) 首段 2MB
         let headLen = min(fileSize, Int64(2 * 1024 * 1024))
@@ -264,6 +267,7 @@ final class BtPlaybackCoordinator: ObservableObject {
                         return
                     }
                 } else {
+                    moovNote = "（moov 未定位，按需加载）"
                     DiagnosticsLog.write("[BT流] 未探测到 moov（可能在中部，按需缓冲）")
                 }
             }
@@ -271,8 +275,10 @@ final class BtPlaybackCoordinator: ObservableObject {
         if Task.isCancelled { return }
 
         update(taskId: taskId, fileIndex: fileIndex, title: title,
-               phase: .ready, progress: 1.0, detail: "首段已就绪", silent: silent)
-        DiagnosticsLog.write("[BT流] 准备完成 文件=\(file.path) 静默=\(silent)")
+               phase: .ready, progress: 1.0, detail: "首段已就绪" + moovNote, silent: silent)
+        let elapsed = Date().timeIntervalSince(prepareStart)
+        DiagnosticsLog.write(String(format: "[BT流] 准备完成 文件=%@ 耗时=%.2fs 静默=%@",
+                                    file.path, elapsed, silent ? "是" : "否"))
         jobs.removeValue(forKey: key)
     }
 

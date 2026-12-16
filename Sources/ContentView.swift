@@ -22,6 +22,7 @@ struct ContentView: View {
     /// 「最近在看」显示条数
     @AppStorage("library.recentCount") private var recentCount = 5
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
+    @AppStorage("bt.enabled") private var btEnabled = true
     @ObservedObject private var followStore = FollowStore.shared
     @State private var pendingLargeConvert: VideoItem?
 
@@ -261,8 +262,10 @@ struct ContentView: View {
                         Button { showAdd = true } label: {
                             Label("手动填写地址", systemImage: "square.and.pencil")
                         }
-                        Button { showBtTasks = true } label: {
-                            Label("磁力下载…", systemImage: "bolt.circle")
+                        if btEnabled {
+                            Button { showBtTasks = true } label: {
+                                Label("磁力下载…", systemImage: "bolt.circle")
+                            }
                         }
                         Button { showHeaders = true } label: {
                             Label("请求头设置…", systemImage: "slider.horizontal.3")
@@ -1684,13 +1687,6 @@ struct EngineSettingsView: View {
                                 Text("\(value) 秒").tag(value)
                             }
                         }
-                    }
-                    NavigationLink {
-                        BtTestView(onRequestClose: {
-                            dismiss()
-                        })
-                    } label: {
-                        Label("磁力（BT）测试", systemImage: "arrow.down.circle")
                     }
                     Toggle("自动生成字幕（语音转写）", isOn: $featureASR)
                     NavigationLink("字幕管理") {

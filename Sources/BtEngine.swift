@@ -129,6 +129,10 @@ final class BtEngine: ObservableObject {
     func add(magnet: String) -> String? {
         var text = magnet.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.lowercased().hasPrefix("magnet:") else { return nil }
+        guard (UserDefaults.standard.object(forKey: "bt.enabled") as? Bool) ?? true else {
+            DiagnosticsLog.write("[BT] 磁力下载已在设置中关闭，拒绝新增任务")
+            return nil
+        }
         ensureStarted()
         // 纯 btih 磁力（没有 tr=）自动补公共 tracker，避免完全依赖 DHT
         if !text.contains("tr=") {

@@ -56,21 +56,23 @@ final class BtLayoutStore {
 
 // MARK: - 播放感知调度器
 
-/// 把播放窗口（当前位置前 2MB ~ 后 12MB）的分片设为最高优先级（set_piece_deadline）
+/// 把播放窗口（当前位置前 2MB ~ 后 16MB）的分片设为最高优先级（set_piece_deadline）
 final class BtScheduler {
     static let shared = BtScheduler()
     private let lock = NSLock()
     private var last: [String: (fileIndex: Int, center: Int64)] = [:]
-    private let ahead: Int64 = 12 * 1024 * 1024
+    private let ahead: Int64 = 16 * 1024 * 1024
     private let behind: Int64 = 2 * 1024 * 1024
     private let minShift: Int64 = 2 * 1024 * 1024
+    private let seekJump: Int64 = 4 * 1024 * 1024
 
     private init() {}
 
     func note(taskId: String, fileIndex: Int, offset: Int64, force: Bool = false) {
         let center = max(0, offset)
         lock.lock()
-        if !force, let prev = last[taskId], prev.fileIndex == fileIndex,
+        let prev = last[taskId]
+        if !force, let prev, prev.fileIndex == fileIndex,
            abs(prev.center - center) < minShift {
             lock.unlock()
             return
@@ -80,6 +82,16 @@ final class BtScheduler {
         let start = max(0, center - behind)
         let length = (center - start) + ahead
         BtBridge.prioritizeRange(taskId, fileIndex: Int32(fileIndex), offset: start, length: length)
+        let taskShort = String(taskId.prefix(8))
+        if let prev {
+            if prev.fileIndex != fileIndex {
+                DiagnosticsLog.write("[BT流] 调度窗口切换文件 文件=\(prev.fileIndex)→\(fileIndex) 位置=\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
+            } else if abs(prev.center - center) >= seekJump {
+                DiagnosticsLog.write("[BT流] 调度窗口跳转（seek） 位置=\(prev.center)→\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
+            }
+        } else if force {
+            DiagnosticsLog.write("[BT流] 调度窗口初始化 文件=\(fileIndex) 位置=\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
+        }
     }
 
     func clear(taskId: String) {
@@ -232,9 +244,6 @@ final class BtStreamServer {
             return
         }
         BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: rangeStart, force: true)
-        if !hasRange {
-            BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: 0, force: true)
-        }
         streamLoop(connection: connection, taskId: taskId, fileIndex: fileIndex, file: file,
                    start: rangeStart, end: rangeEnd)
     }
@@ -255,32 +264,60 @@ final class BtStreamServer {
             default: break
             }
         }
+        // 监听客户端关闭（AVPlayer seek 会断开旧连接）→ 及时停止等待
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, isComplete, error in
+            if isComplete || error != nil { cancelled.set() }
+        }
         let url = BtLayoutStore.fileURL(taskId: taskId, relativePath: file.path)
         guard let fh = try? FileHandle(forReadingFrom: url) else {
             connection.cancel()
             return
         }
         defer { try? fh.close() }
+        let taskShort = String(taskId.prefix(8))
         var cursor = start
         let chunk: Int64 = 256 * 1024
+        var totalWait: TimeInterval = 0
+        var notifiedStall = false
         while cursor <= end && !cancelled.get() {
             let want = min(chunk, end - cursor + 1)
-            let deadline = Date().addingTimeInterval(120)
+            let waitStart = Date()
+            let deadline = waitStart.addingTimeInterval(120)
             var ready = false
+            var lastLogAt: Date?
             while !cancelled.get() {
                 if BtBridge.rangeReady(taskId, fileIndex: Int32(fileIndex), offset: cursor, length: want) {
                     ready = true
                     break
                 }
-                BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: cursor)
+                let waited = Date().timeIntervalSince(waitStart)
+                if waited > 1.0, lastLogAt == nil {
+                    lastLogAt = Date()
+                    DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
+                } else if let lastLogAt, Date().timeIntervalSince(lastLogAt) >= 5.0 {
+                    lastLogAt = Date()
+                    DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
+                }
+                if waited > 4.0, !notifiedStall {
+                    notifiedStall = true
+                    Task { @MainActor in
+                        PlaybackStore.shared.notifyTransient("源较慢，正在等待数据…")
+                    }
+                }
                 if Date() > deadline { break }
                 Thread.sleep(forTimeInterval: 0.1)
             }
             guard ready else {
-                DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor)")
+                if !cancelled.get() {
+                    DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor)")
+                } else {
+                    DiagnosticsLog.write("[BT流] 客户端断开（seek/关闭），停止旧连接 file=\(fileIndex) off=\(cursor)")
+                }
                 connection.cancel()
                 return
             }
+            let waited = Date().timeIntervalSince(waitStart)
+            if waited > 0.3 { totalWait += waited }
             var data = Data()
             do {
                 try fh.seek(toOffset: UInt64(cursor))
@@ -301,6 +338,9 @@ final class BtStreamServer {
             sem.wait()
             cursor += Int64(data.count)
             BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: cursor)
+        }
+        if totalWait > 1.0 {
+            DiagnosticsLog.write("[BT流] 连接结束 文件=\(fileIndex) 位置=\(cursor)/\(end) 累计等待=\(String(format: "%.1f", totalWait))s task=\(taskShort)")
         }
         connection.send(content: nil, contentContext: .defaultMessage, isComplete: true,
                         completion: .contentProcessed { _ in connection.cancel() })

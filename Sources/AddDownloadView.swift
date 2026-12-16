@@ -12,13 +12,18 @@ struct AddDownloadView: View {
     @State private var pendingUnsupported: [(url: URL, title: String, detail: String)] = []
     @State private var showUnsupported = false
     @State private var isProbing = false
+    @AppStorage("bt.enabled") private var btEnabled = true
 
     var body: some View {
         NavigationStack {
             List {
                 editorSection
                 if !magnetLines.isEmpty {
-                    magnetSection
+                    if btEnabled {
+                        magnetSection
+                    } else {
+                        disabledMagnetSection
+                    }
                 }
                 if !rows.isEmpty {
                     resultSection
@@ -83,6 +88,19 @@ struct AddDownloadView: View {
             Text("磁力链接")
         } footer: {
             Text("磁力任务会先获取元数据，再选择文件下载/边下边播（详见 设置 → 磁力下载（BT））。")
+        }
+    }
+
+    private var disabledMagnetSection: some View {
+        Section {
+            Text("检测到 \(magnetLines.count) 个磁力链接")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("磁力下载已在设置中关闭；如需添加，请到 设置 → 磁力下载（BT）开启「启用磁力下载/流式播放」。")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        } header: {
+            Text("磁力链接")
         }
     }
 
