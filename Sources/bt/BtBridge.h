@@ -29,6 +29,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// 清除某任务的全部分片优先级
 + (void)resetPriorities:(NSString *)taskId;
 
+/// 只下所选文件（其余文件不下载、不写盘）
++ (void)setSelectedFiles:(NSString *)taskId indexes:(NSArray<NSNumber *> *)indexes;
+/// 区间内已就绪分片覆盖的字节数（用于准备播放的百分比）
++ (int64_t)readyBytesInRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
+
+/// 断点续传：请求保存 resume（写入 BtCache/<taskId>/resume.dat）
++ (void)requestSaveResume:(NSString *)taskId;
+/// 启动恢复任务（优先用 resume.dat，否则退回 magnet）
++ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet;
+
 @end
 
 NS_ASSUME_NONNULL_END

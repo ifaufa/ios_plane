@@ -13,10 +13,16 @@
 #include <libtorrent/string_view.hpp>
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/file_storage.hpp>
+#include <libtorrent/download_priority.hpp>
+#include <libtorrent/write_resume_data.hpp>
+#include <libtorrent/read_resume_data.hpp>
+#include <libtorrent/span.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdlib.h>
+#include <fstream>
 #include <exception>
 #include <map>
 #include <set>
@@ -34,6 +40,8 @@ static std::map<std::string, std::string> gLastStatus;       // 状态变化日�
 static std::map<std::string, double> gLastStatusAt;          // 上次写状态日志的时间
 static std::map<std::string, double> gLastHealthAt;          // 上次写连接健康日志的时间
 static std::map<std::string, std::set<int>> gDeadlines;      // 播放窗口：已设 deadline 的分片集合
+static std::map<std::string, std::set<int>> gSelected;       // 每个任务已选中的文件 index
+static std::map<std::string, double> gLastResumeAt;          // 上次触发 save_resume_data 的时间
 static dispatch_queue_t gQueue = nullptr;
 
 static void BTLog(NSString *msg) {
@@ -134,6 +142,21 @@ static void bt_poll(void) {
                 if (lt::alert_cast<lt::tracker_reply_alert>(al)) { bt_alert_log("tracker_reply", al); }
                 if (lt::alert_cast<lt::portmap_alert>(al)) { bt_alert_log("portmap", al); }
                 if (lt::alert_cast<lt::portmap_error_alert>(al)) { bt_alert_log("portmap_error", al); }
+                if (auto *ra = lt::alert_cast<lt::save_resume_data_alert>(al)) {
+                    std::string tid = bt_task_for_handle(ra->handle);
+                    if (!tid.empty()) {
+                        try {
+                            std::vector<char> buf = lt::write_resume_data_buf(ra->params);
+                            std::string path = gSaveRoot + "/" + tid + "/resume.dat";
+                            FILE *f = std::fopen(path.c_str(), "wb");
+                            if (f) {
+                                std::fwrite(buf.data(), 1, buf.size(), f);
+                                std::fclose(f);
+                            }
+                        } catch (...) {}
+                    }
+                }
+                if (lt::alert_cast<lt::save_resume_data_failed_alert>(al)) { bt_alert_log("save_resume_failed", al); }
                 if (auto *a = lt::alert_cast<lt::add_torrent_alert>(al)) {
                     if (a->error) {
                         BTLog([NSString stringWithFormat:@"[BT] add_torrent 错误: %s",
@@ -246,6 +269,16 @@ static void bt_poll(void) {
                     } catch (...) {
                         BTLog([NSString stringWithFormat:@"[BT] 连接健康 读取失败 taskId=%@", tid]);
                     }
+                }
+                // 每 20 秒自动保存一次 resume（用于断点续传 / 重启恢复）
+                auto resumeTime = gLastResumeAt.find(taskId);
+                if (resumeTime == gLastResumeAt.end() || now - resumeTime->second >= 20.0) {
+                    gLastResumeAt[taskId] = now;
+                    try {
+                        if (handle.torrent_file()) {
+                            handle.save_resume_data(lt::torrent_handle::save_info_dict);
+                        }
+                    } catch (...) {}
                 }
                 NSString *errText = @"";
                 if (st.errc) {
@@ -393,6 +426,8 @@ static void (^_onLog)(NSString *) = nil;
                 if (iter->first == tid) { gPending.erase(iter); break; }
             }
             gDeadlines.erase(tid);
+            gSelected.erase(tid);
+            gLastResumeAt.erase(tid);
             gLastStatus.erase(tid);
             gLastStatusAt.erase(tid);
             gLastHealthAt.erase(tid);
@@ -483,6 +518,12 @@ static void (^_onLog)(NSString *) = nil;
             if (!ti) { return; }
             auto fs = ti->files();
             if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
+            // 未选中的文件不参与播放优先调度（避免把未选文件的片抢下来）
+            {
+                auto sit = gSelected.find(tid);
+                if (sit != gSelected.end() && !sit->second.empty()
+                    && sit->second.find(fileIndex) == sit->second.end()) { return; }
+            }
             int64_t fileOffset = fs.file_offset(fileIndex);
             int64_t fileSize = fs.file_size(fileIndex);
             int64_t relStart = std::max<int64_t>(0, offset);
@@ -530,6 +571,150 @@ static void (^_onLog)(NSString *) = nil;
             }
             gDeadlines.erase(tid);
         } catch (...) {}
+    });
+}
+
+#pragma mark - M1：只下所选文件 / 进度 / 断点续传
+
++ (void)setSelectedFiles:(NSString *)taskId indexes:(NSArray<NSNumber *> *)indexes {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    std::vector<int> list;
+    for (NSNumber *n in indexes ?: @[]) { list.push_back(n.intValue); }
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            lt::torrent_handle handle = it->second;
+            auto ti = handle.torrent_file();
+            if (!ti) { return; }
+            auto fs = ti->files();
+            int n = fs.num_files();
+            std::vector<lt::download_priority_t> prio((size_t)n, lt::dont_download);
+            std::set<int> sel;
+            for (int idx : list) {
+                if (idx >= 0 && idx < n) {
+                    prio[(size_t)idx] = lt::default_priority;
+                    sel.insert(idx);
+                }
+            }
+            // 变更选择时清掉旧 deadline，避免继续优先未选文件
+            for (int p : gDeadlines[tid]) { handle.reset_piece_deadline(lt::piece_index_t(p)); }
+            gDeadlines.erase(tid);
+            gSelected[tid] = sel;
+            handle.prioritize_files(prio);
+            BTLog([NSString stringWithFormat:@"[BT] 选择文件 %lu/%d 个 @%@",
+                   (unsigned long)sel.size(), n, taskId]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] setSelectedFiles 异常: %s", e.what()]);
+        } catch (...) {}
+    });
+}
+
++ (int64_t)readyBytesInRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length {
+    bt_ensure_queue();
+    __block int64_t ready = 0;
+    dispatch_sync(gQueue, ^{
+        try {
+            std::string tid = taskId ? taskId.UTF8String : "";
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            auto ti = it->second.torrent_file();
+            if (!ti) { return; }
+            auto fs = ti->files();
+            if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
+            int64_t fileOffset = fs.file_offset(fileIndex);
+            int64_t fileSize = fs.file_size(fileIndex);
+            int64_t relStart = std::max<int64_t>(0, offset);
+            int64_t relEnd = std::min<int64_t>(fileSize, relStart + std::max<int64_t>(1, length));
+            if (relEnd <= relStart) { return; }
+            int64_t absStart = fileOffset + relStart;
+            int64_t absEnd = fileOffset + relEnd - 1;
+            int64_t pieceLen = fs.piece_length();
+            if (pieceLen <= 0) { return; }
+            int first = (int)(absStart / pieceLen);
+            int last = (int)(absEnd / pieceLen);
+            for (int p = first; p <= last; p++) {
+                if (!it->second.have_piece(lt::piece_index_t(p))) { continue; }
+                int64_t ps = (int64_t)p * pieceLen;
+                int64_t pe = ps + pieceLen - 1;
+                int64_t lo = std::max<int64_t>(absStart, ps);
+                int64_t hi = std::min<int64_t>(absEnd, pe);
+                if (hi >= lo) { ready += (hi - lo + 1); }
+            }
+        } catch (...) {
+            ready = 0;
+        }
+    });
+    return ready;
+}
+
++ (void)requestSaveResume:(NSString *)taskId {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            lt::torrent_handle handle = it->second;
+            if (!handle.torrent_file()) { return; }
+            handle.save_resume_data(lt::torrent_handle::save_info_dict);
+            BTLog([NSString stringWithFormat:@"[BT] 已请求保存 resume %@", taskId]);
+        } catch (...) {}
+    });
+}
+
++ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    std::string uri = magnet ? magnet.UTF8String : "";
+    dispatch_async(gQueue, ^{
+        if (!gSession) {
+            BTLog(@"[BT] 恢复任务失败：session 未创建");
+            return;
+        }
+        try {
+            lt::error_code ec;
+            lt::add_torrent_params atp;
+            bool loaded = false;
+            std::string resumePath = gSaveRoot + "/" + tid + "/resume.dat";
+            {
+                std::ifstream f(resumePath, std::ios::binary);
+                if (f) {
+                    std::vector<char> buf((std::istreambuf_iterator<char>(f)),
+                                          std::istreambuf_iterator<char>());
+                    if (!buf.empty()) {
+                        lt::error_code rec;
+                        atp = lt::read_resume_data(lt::span<char const>(buf), rec);
+                        if (!rec) { loaded = true; }
+                    }
+                }
+            }
+            if (!loaded) {
+                atp = lt::parse_magnet_uri(uri, ec);
+                if (ec) {
+                    BTLog([NSString stringWithFormat:@"[BT] 恢复任务 parse 失败: %s", ec.message().c_str()]);
+                    return;
+                }
+            } else {
+                // 补上磁力里的 tracker（若 resume 里没有）
+                lt::error_code mec;
+                auto matp = lt::parse_magnet_uri(uri, mec);
+                if (!mec && atp.trackers.empty()) { atp.trackers = matp.trackers; }
+                // 恢复时强制启用下载（resume 里若带 paused 等标志，清掉 paused）
+                atp.flags &= ~lt::torrent_flags::paused;
+            }
+            atp.save_path = gSaveRoot + "/" + tid;
+            ::mkdir(atp.save_path.c_str(), 0755);
+            gPending.push_back(std::make_pair(tid, atp.info_hashes));
+            gSession->async_add_torrent(atp);
+            BTLog([NSString stringWithFormat:@"[BT] 恢复任务 %@（%@）",
+                   taskId, loaded ? @"resume" : @"magnet"]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] 恢复任务异常: %s", e.what()]);
+        } catch (...) {
+            BTLog(@"[BT] 恢复任务未知异常");
+        }
     });
 }
 

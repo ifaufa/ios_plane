@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Phase 0 验证页：加磁力 → 看元数据/进度/文件列表
+/// Phase 0 验证页：加磁力 → 看元数据/进度/文件列表 → 选文件 → 边下边播
 struct BtTestView: View {
     var onRequestClose: (() -> Void)? = nil
     @StateObject private var engine = BtEngine.shared
+    @StateObject private var coordinator = BtPlaybackCoordinator.shared
     @State private var magnet = ""
     @State private var toast: String?
 
@@ -25,9 +26,9 @@ struct BtTestView: View {
                 }
                 .disabled(magnet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } header: {
-                Text("添加（仅用于 Phase 0 验证）")
+                Text("添加")
             } footer: {
-                Text("请使用公开/合法测试资源（如 Debian 官方 torrent 的磁力链接）。")
+                Text("请使用公开/合法测试资源。仅下载你勾选的文件；默认自动勾选最大的视频文件。")
             }
 
             Section {
@@ -48,39 +49,39 @@ struct BtTestView: View {
                                 .foregroundStyle(.red)
                         }
                         if task.hasMetadata {
-                            ForEach(task.files.prefix(10)) { file in
+                            ForEach(task.files.prefix(12)) { file in
                                 HStack(spacing: 6) {
+                                    Button {
+                                        let selected = task.selected.contains(file.id)
+                                        engine.setSelected(taskId: task.id,
+                                                           fileIndex: file.id,
+                                                           selected: !selected)
+                                    } label: {
+                                        Image(systemName: task.selected.contains(file.id)
+                                              ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(task.selected.contains(file.id)
+                                                             ? Color.accentColor : Color.secondary)
+                                    }
+                                    .buttonStyle(.plain)
                                     Text(file.path)
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(task.selected.contains(file.id)
+                                                         ? .primary : .secondary)
                                         .lineLimit(1)
                                     Spacer()
                                     Text(Self.sizeText(file.size))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     if Self.isMP4(file.path) {
-                                        Button("播放") {
-                                            toast = "正在缓冲首个片段…"
-                                            // 播放器全屏挂在根视图；测试页在“设置”sheet 内，
-                                            // 必须先关闭该 sheet，否则 fullScreenCover 无法呈现（只有声音没画面）
-                                            onRequestClose?()
-                                            let tid = task.id
-                                            let fid = file.id
-                                            let name = task.name
-                                            DiagnosticsLog.write("[BT流] 关闭设置弹层，准备播放 文件=\(fid)")
-                                            Task { @MainActor in
-                                                try? await Task.sleep(nanoseconds: 500_000_000)
-                                                BtPlaybackCoordinator.shared.play(taskId: tid,
-                                                                                  fileIndex: fid,
-                                                                                  title: name)
-                                            }
+                                        Button(playLabel(task: task, file: file)) {
+                                            tapPlay(task: task, file: file)
                                         }
                                         .font(.caption2.weight(.semibold))
                                         .buttonStyle(.bordered)
                                     }
                                 }
                             }
-                            if task.files.count > 10 {
+                            if task.files.count > 12 {
                                 Text("… 共 \(task.files.count) 个文件")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -97,6 +98,8 @@ struct BtTestView: View {
                 }
             } header: {
                 Text("任务")
+            } footer: {
+                Text("勾选的文件才会下载；未选文件不占带宽与空间。已屏蔽/未选中的文件不显示播放。")
             }
         }
         .navigationTitle("磁力（BT）测试")
@@ -115,6 +118,78 @@ struct BtTestView: View {
                         self.toast = nil
                     }
             }
+        }
+        .overlay {
+            if let p = coordinator.prep, p.phase != .ready {
+                ZStack {
+                    Color.black.opacity(0.25).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Text(p.phase == .failed ? "准备失败" : "准备播放")
+                            .font(.headline)
+                        ProgressView(value: p.phase == .failed ? 0 : min(max(p.progress, 0), 1))
+                            .frame(width: 220)
+                        Text("\(Int((p.progress * 100).rounded()))% · \(p.detail)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 16) {
+                            Button("取消", role: .cancel) {
+                                coordinator.cancelPrep()
+                            }
+                            .buttonStyle(.bordered)
+                            if p.phase == .failed {
+                                Button("重试") {
+                                    coordinator.beginPlayback(taskId: p.taskId,
+                                                              fileIndex: p.fileIndex,
+                                                              title: p.title)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(24)
+                }
+            }
+        }
+        .onChange(of: coordinator.prep) { prep in
+            guard let prep, prep.phase == .ready else { return }
+            let tid = prep.taskId
+            let fid = prep.fileIndex
+            let title = prep.title
+            coordinator.clearPrep()
+            DiagnosticsLog.write("[BT流] 已就绪：关闭设置弹层并打开播放器 文件=\(fid)")
+            onRequestClose?()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                await coordinator.presentPlayer(taskId: tid, fileIndex: fid, title: title)
+            }
+        }
+    }
+
+    private func tapPlay(task: BtEngine.TaskState, file: BtEngine.FileInfo) {
+        if !task.selected.contains(file.id) {
+            engine.setSelected(taskId: task.id, fileIndex: file.id, selected: true)
+        }
+        BtPlaybackCoordinator.shared.beginPlayback(taskId: task.id,
+                                                   fileIndex: file.id,
+                                                   title: task.name)
+    }
+
+    private func playLabel(task: BtEngine.TaskState, file: BtEngine.FileInfo) -> String {
+        guard let p = coordinator.readyPrep(taskId: task.id, fileIndex: file.id) else {
+            return "播放"
+        }
+        switch p.phase {
+        case .ready:
+            return "播放"
+        case .waitingHead, .locatingMoov, .waitingMoov:
+            return "缓冲 \(Int((p.progress * 100).rounded()))%"
+        case .failed:
+            return "重试"
+        case .cancelled, .idle:
+            return "播放"
         }
     }
 
