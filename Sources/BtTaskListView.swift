@@ -117,7 +117,7 @@ struct BtTaskListView: View {
         } header: {
             Text("任务（\(engine.tasks.count)）")
         } footer: {
-            Text("已暂停的任务点「继续」恢复；「转存到视频库」会把勾选的文件复制到视频库（需要该任务已完成）。")
+            Text("已暂停的任务点「继续」恢复；App 退到后台会自动暂停下载、回到前台自动继续（仅前台有效）；下载完成后会提示并可手动「转存到视频库」。")
         }
     }
 
@@ -138,6 +138,18 @@ struct BtTaskListView: View {
                 Text(task.error)
                     .font(.caption)
                     .foregroundStyle(.red)
+            }
+            if !task.hint.isEmpty {
+                HStack(spacing: 8) {
+                    Text(task.hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("重试") {
+                        engine.retryTask(id: task.id)
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                }
             }
             HStack(spacing: 8) {
                 if let file = primaryPlayable(task) {
@@ -219,6 +231,10 @@ struct BtTaskListView: View {
                         }
                         .font(.caption2)
                         .buttonStyle(.bordered)
+                    } else if BtEngine.isUnsupportedVideo(file.path) {
+                        Text("暂不支持播放")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

@@ -25,6 +25,9 @@ struct AddDownloadView: View {
                         disabledMagnetSection
                     }
                 }
+                if !ed2kLines.isEmpty {
+                    ed2kNoteSection
+                }
                 if !rows.isEmpty {
                     resultSection
                 }
@@ -101,6 +104,27 @@ struct AddDownloadView: View {
                 .foregroundStyle(.orange)
         } header: {
             Text("磁力链接")
+        }
+    }
+
+    // MARK: - eD2K（仅提示暂不支持）
+
+    private var ed2kLines: [String] {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.lowercased().hasPrefix("ed2k://") }
+    }
+
+    private var ed2kNoteSection: some View {
+        Section {
+            Text("检测到 \(ed2kLines.count) 个 eD2K 链接")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("暂不支持 eD2K 直接下载/播放，建议改用磁力（magnet:）或 HTTP 链接。")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        } header: {
+            Text("eD2K 链接")
         }
     }
 

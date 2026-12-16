@@ -36,11 +36,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 断点续传：请求保存 resume（写入 BtCache/<taskId>/resume.dat）
 + (void)requestSaveResume:(NSString *)taskId;
-/// 启动恢复任务（优先用 resume.dat，否则退回 magnet）
-+ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet;
+/// 启动恢复任务（优先用 resume.dat，否则退回 magnet）；paused=YES 时恢复后保持暂停
++ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet paused:(BOOL)paused;
 
-/// 暂停 / 继续任务
+/// 暂停 / 继续任务（用户手动：强制停止 / 恢复自动管理）
 + (void)setPaused:(NSString *)taskId paused:(BOOL)paused;
+/// 无源/元数据卡住时：强制重新向 tracker / DHT 通告
++ (void)retryTask:(NSString *)taskId;
+/// 退后台暂停全部运行中的任务（不改变用户手动暂停的标记）
++ (void)pauseAllForBackground;
+/// 回前台恢复由退后台暂停的任务
++ (void)resumeAllFromBackground;
 /// 把设置页改动（连接上限/并发任务数）即时应用到当前 session
 + (void)applyRuntimeSettings;
 

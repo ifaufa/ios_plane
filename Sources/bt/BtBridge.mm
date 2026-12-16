@@ -42,7 +42,19 @@ static std::map<std::string, double> gLastHealthAt;          // 上次写连接�
 static std::map<std::string, std::set<int>> gDeadlines;      // 播放窗口：已设 deadline 的分片集合
 static std::map<std::string, std::set<int>> gSelected;       // 每个任务已选中的文件 index
 static std::map<std::string, double> gLastResumeAt;          // 上次触发 save_resume_data 的时间
+static std::set<std::string> gUserPaused;                    // 用户手动暂停的任务（需强制停止，清 auto_managed）
+static std::set<std::string> gBackgroundPaused;              // 因退后台被暂停的任务（回前台恢复）
 static dispatch_queue_t gQueue = nullptr;
+
+/// 对用户手动暂停的任务应用"强制停止"语义：清 auto_managed，否则队列管理器会自动恢复
+static void bt_apply_user_paused(const std::string &tid, const lt::torrent_handle &h) {
+    try {
+        if (gUserPaused.count(tid)) {
+            h.unset_flags(lt::torrent_flags::auto_managed);
+            h.pause();
+        }
+    } catch (...) {}
+}
 
 static void BTLog(NSString *msg) {
     if (!msg) { return; }
@@ -86,6 +98,7 @@ static void bt_resolve_pending(void) {
             for (auto it = gPending.begin(); it != gPending.end(); ++it) {
                 if (h.info_hashes() == it->second) {
                     gHandles[it->first] = h;
+                    bt_apply_user_paused(it->first, h);
                     BTLog([NSString stringWithFormat:@"[BT] 绑定 handle 成功 taskId=%@",
                            [NSString stringWithUTF8String:it->first.c_str()]]);
                     gPending.erase(it);
@@ -166,6 +179,7 @@ static void bt_poll(void) {
                         for (auto it = gPending.begin(); it != gPending.end(); ++it) {
                             if (a->handle.info_hashes() == it->second) {
                                 gHandles[it->first] = a->handle;
+                                bt_apply_user_paused(it->first, a->handle);
                                 BTLog([NSString stringWithFormat:@"[BT] 绑定 handle 成功 taskId=%@",
                                        [NSString stringWithUTF8String:it->first.c_str()]]);
                                 gPending.erase(it);
@@ -293,7 +307,7 @@ static void bt_poll(void) {
                     @"peers": @(st.num_peers),
                     @"rate": @((long long)st.download_rate),
                     @"error": errText,
-                    @"paused": @(handle.is_paused())
+                    @"paused": @(handle.is_paused() || gUserPaused.count(taskId) > 0)
                 };
                 void (^block)(NSString *, NSDictionary *) = BtBridge.onStatus;
                 if (block) {
@@ -434,6 +448,8 @@ static void (^_onLog)(NSString *) = nil;
             }
             gDeadlines.erase(tid);
             gSelected.erase(tid);
+            gUserPaused.erase(tid);
+            gBackgroundPaused.erase(tid);
             gLastResumeAt.erase(tid);
             gLastStatus.erase(tid);
             gLastStatusAt.erase(tid);
@@ -671,10 +687,11 @@ static void (^_onLog)(NSString *) = nil;
     });
 }
 
-+ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet {
++ (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet paused:(BOOL)paused {
     bt_ensure_queue();
     std::string tid = taskId ? taskId.UTF8String : "";
     std::string uri = magnet ? magnet.UTF8String : "";
+    BOOL shouldPause = paused;
     dispatch_async(gQueue, ^{
         if (!gSession) {
             BTLog(@"[BT] 恢复任务失败：session 未创建");
@@ -708,15 +725,23 @@ static void (^_onLog)(NSString *) = nil;
                 lt::error_code mec;
                 auto matp = lt::parse_magnet_uri(uri, mec);
                 if (!mec && atp.trackers.empty()) { atp.trackers = matp.trackers; }
-                // 恢复时强制启用下载（resume 里若带 paused 等标志，清掉 paused）
+            }
+            // 恢复暂停状态：手动暂停的任务必须清 auto_managed（否则会被队列自动恢复）
+            if (shouldPause) {
+                atp.flags &= ~lt::torrent_flags::auto_managed;
+                atp.flags |= lt::torrent_flags::paused;
+                gUserPaused.insert(tid);
+            } else {
                 atp.flags &= ~lt::torrent_flags::paused;
+                atp.flags |= lt::torrent_flags::auto_managed;
+                gUserPaused.erase(tid);
             }
             atp.save_path = gSaveRoot + "/" + tid;
             ::mkdir(atp.save_path.c_str(), 0755);
             gPending.push_back(std::make_pair(tid, atp.info_hashes));
             gSession->async_add_torrent(atp);
-            BTLog([NSString stringWithFormat:@"[BT] 恢复任务 %@（%@）",
-                   taskId, loaded ? @"resume" : @"magnet"]);
+            BTLog([NSString stringWithFormat:@"[BT] 恢复任务 %@（%@%@）",
+                   taskId, loaded ? @"resume" : @"magnet", shouldPause ? @"，保持暂停" : @""]);
         } catch (std::exception const &e) {
             BTLog([NSString stringWithFormat:@"[BT] 恢复任务异常: %s", e.what()]);
         } catch (...) {
@@ -731,15 +756,91 @@ static void (^_onLog)(NSString *) = nil;
     BOOL shouldPause = paused;
     dispatch_async(gQueue, ^{
         try {
-            auto it = gHandles.find(tid);
-            if (it == gHandles.end() || !it->second.is_valid()) { return; }
             if (shouldPause) {
-                it->second.pause();
+                gUserPaused.insert(tid);
             } else {
-                it->second.resume();
+                gUserPaused.erase(tid);
+            }
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) {
+                BTLog([NSString stringWithFormat:@"[BT] %@意图已记录（等待句柄绑定）%@",
+                       shouldPause ? @"暂停" : @"继续", taskId]);
+                return;
+            }
+            lt::torrent_handle handle = it->second;
+            if (shouldPause) {
+                // 强制停止：必须清 auto_managed，否则 libtorrent 的队列管理器会自动恢复它
+                handle.unset_flags(lt::torrent_flags::auto_managed);
+                handle.pause();
+            } else {
+                // 恢复自动管理并继续
+                handle.set_flags(lt::torrent_flags::auto_managed);
+                handle.resume();
             }
             BTLog([NSString stringWithFormat:@"[BT] %@任务 %@",
                    shouldPause ? @"暂停" : @"继续", taskId]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] setPaused 异常: %s", e.what()]);
+        } catch (...) {}
+    });
+}
+
++ (void)retryTask:(NSString *)taskId {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            lt::torrent_handle handle = it->second;
+            handle.force_reannounce();
+            handle.force_dht_announce();
+            BTLog([NSString stringWithFormat:@"[BT] 重试任务（重新通告 tracker/DHT）%@", taskId]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] retryTask 异常: %s", e.what()]);
+        } catch (...) {}
+    });
+}
+
++ (void)pauseAllForBackground {
+    bt_ensure_queue();
+    dispatch_async(gQueue, ^{
+        try {
+            for (auto &pair : gHandles) {
+                lt::torrent_handle &h = pair.second;
+                if (!h.is_valid()) { continue; }
+                if (h.is_paused()) { continue; }                 // 已是暂停（用户手动）的不动
+                if (gUserPaused.count(pair.first)) { continue; }
+                h.unset_flags(lt::torrent_flags::auto_managed);
+                h.pause();
+                gBackgroundPaused.insert(pair.first);
+            }
+            BTLog([NSString stringWithFormat:@"[BT] 退后台：已暂停 %lu 个运行中任务",
+                   (unsigned long)gBackgroundPaused.size()]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] pauseAll 异常: %s", e.what()]);
+        } catch (...) {}
+    });
+}
+
++ (void)resumeAllFromBackground {
+    bt_ensure_queue();
+    dispatch_async(gQueue, ^{
+        try {
+            size_t resumed = 0;
+            for (const std::string &tid : gBackgroundPaused) {
+                auto it = gHandles.find(tid);
+                if (it == gHandles.end() || !it->second.is_valid()) { continue; }
+                if (gUserPaused.count(tid)) { continue; }
+                lt::torrent_handle handle = it->second;
+                handle.set_flags(lt::torrent_flags::auto_managed);
+                handle.resume();
+                resumed++;
+            }
+            gBackgroundPaused.clear();
+            BTLog([NSString stringWithFormat:@"[BT] 回前台：已恢复 %lu 个任务", (unsigned long)resumed]);
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] resumeAll 异常: %s", e.what()]);
         } catch (...) {}
     });
 }

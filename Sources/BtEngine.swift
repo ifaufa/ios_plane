@@ -32,10 +32,15 @@ final class BtEngine: ObservableObject {
         var paused: Bool = false
         var addedAt: Date = Date()
         var lastPlayedAt: Date?
+        var hint: String = ""
     }
 
     @Published var tasks: [TaskState] = []
     private var started = false
+    private var pauseIntentUntil: [String: Date] = [:]
+    private var progressTrack: [String: (downloaded: Int64, state: Int, at: Date)] = [:]
+    private var metadataWaitSince: [String: Date] = [:]
+    private var lastErrorLogged: [String: String] = [:]
 
     private init() {}
 
@@ -73,6 +78,7 @@ final class BtEngine: ObservableObject {
             t.completed = record.completed
             t.addedAt = record.addedAt
             t.lastPlayedAt = record.lastPlayedAt
+            t.paused = record.paused ?? false
             t.files = record.files.map { FileInfo(id: $0.index, path: $0.path, size: $0.size, offset: $0.offset) }
             if record.pieceLength > 0, !record.files.isEmpty {
                 let layoutFiles = record.files.map {
@@ -96,21 +102,33 @@ final class BtEngine: ObservableObject {
         BtBridge.start(withSaveRoot: root.path)
         DiagnosticsLog.write("[BT] 引擎启动 saveRoot=" + root.path + " 恢复任务 " + String(records.count) + " 个")
 
-        // 逐个恢复会话任务（优先 resume.dat，其次 magnet）
+        // 逐个恢复会话任务（优先 resume.dat，其次 magnet）；暂停状态一并恢复
         for record in records {
-            BtBridge.addRestoredTask(record.id, magnet: record.magnet)
+            if !record.hasMetadata {
+                metadataWaitSince[record.id] = Date()
+            }
+            BtBridge.addRestoredTask(record.id, magnet: record.magnet, paused: record.paused ?? false)
         }
+
+        CompletionFeedback.requestAuthorizationIfNeeded()
 
         DispatchQueue.main.async { [weak self] in
             self?.enforceCacheLimit()
         }
 
-        // 退后台前保存 resume 与任务记录
+        // 退后台前保存 resume 与任务记录，并暂停下载；回前台恢复
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.saveBeforeBackground()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.resumeAfterForeground()
             }
         }
     }
@@ -120,7 +138,13 @@ final class BtEngine: ObservableObject {
         for task in tasks where !task.completed {
             BtBridge.requestSaveResume(task.id)
         }
-        DiagnosticsLog.write("[BT] 退后台：已保存任务记录并请求 resume")
+        BtBridge.pauseAllForBackground()
+        DiagnosticsLog.write("[BT] 退后台：保存任务记录并请求 resume，暂停后台下载")
+    }
+
+    private func resumeAfterForeground() {
+        BtBridge.resumeAllFromBackground()
+        DiagnosticsLog.write("[BT] 回前台：恢复后台暂停的任务")
     }
 
     // MARK: - 添加 / 删除
@@ -153,6 +177,7 @@ final class BtEngine: ObservableObject {
         var state = TaskState(id: id, magnet: text)
         state.addedAt = now
         tasks.insert(state, at: 0)
+        metadataWaitSince[id] = now
         let record = BtTaskRecord(id: id, magnet: text, addedAt: now)
         BtTaskStore.shared.upsert(record)
         BtBridge.addMagnet(text, taskId: id)
@@ -167,8 +192,22 @@ final class BtEngine: ObservableObject {
         guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
         let next = !tasks[idx].paused
         tasks[idx].paused = next
+        tasks[idx].hint = ""
+        pauseIntentUntil[id] = Date().addingTimeInterval(1.5)
+        progressTrack[id] = (tasks[idx].downloaded, tasks[idx].state, Date())
         BtBridge.setPaused(id, paused: next)
+        BtTaskStore.shared.update(id: id) { $0.paused = next }
         DiagnosticsLog.write("[BT] " + (next ? "暂停" : "继续") + "任务 " + id)
+    }
+
+    /// 无源/元数据卡住时的「重试」：强制重新通告 tracker 与 DHT，并重置等待计时
+    func retryTask(id: String) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        BtBridge.retryTask(id)
+        metadataWaitSince[id] = Date()
+        progressTrack[id] = (tasks[idx].downloaded, tasks[idx].state, Date())
+        tasks[idx].hint = ""
+        DiagnosticsLog.write("[BT] 重试任务 " + id)
     }
 
     func markPlayed(taskId: String) {
@@ -250,6 +289,10 @@ final class BtEngine: ObservableObject {
         // 清理该任务缓存目录（避免孤儿文件占空间）
         let dir = BtLayoutStore.cacheRoot().appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
+        pauseIntentUntil.removeValue(forKey: id)
+        progressTrack.removeValue(forKey: id)
+        metadataWaitSince.removeValue(forKey: id)
+        lastErrorLogged.removeValue(forKey: id)
         tasks.removeAll { $0.id == id }
         DiagnosticsLog.write("[BT] 移除任务 " + id)
     }
@@ -360,39 +403,105 @@ final class BtEngine: ObservableObject {
             record.hasMetadata = true
         }
         refreshLayout(taskId: taskId)
+        metadataWaitSince.removeValue(forKey: taskId)
+        tasks[idx].hint = ""
         DiagnosticsLog.write("[BT] 元数据就绪 " + name + " 文件 " + String(tasks[idx].files.count) + " 个")
     }
 
     private func applyStatus(taskId: String, status: [String: Any]) {
         guard let idx = tasks.firstIndex(where: { $0.id == taskId }) else { return }
-        if let err = status["error"] as? String, !err.isEmpty {
-            tasks[idx].error = err
-            DiagnosticsLog.write("[BT] 错误 " + err)
-            return
+        // 错误信息（可能是只含 error 的部分回调）
+        if let err = status["error"] as? String {
+            if err.isEmpty {
+                tasks[idx].error = ""
+                lastErrorLogged.removeValue(forKey: taskId)
+            } else {
+                tasks[idx].error = err
+                if lastErrorLogged[taskId] != err {
+                    lastErrorLogged[taskId] = err
+                    DiagnosticsLog.write("[BT] 错误 " + err)
+                }
+            }
         }
+        // 只含 error 的部分状态：后面的字段不更新
+        guard status["state"] != nil else { return }
         if let v = status["name"] as? String, !v.isEmpty { tasks[idx].name = v }
         if let v = status["hasMetadata"] as? Bool { tasks[idx].hasMetadata = v }
         if tasks[idx].hasMetadata, BtLayoutStore.shared.layout(taskId: taskId) == nil {
             refreshLayout(taskId: taskId)
         }
         if let v = status["state"] as? Int { tasks[idx].state = v }
-        tasks[idx].total = (status["total"] as? NSNumber)?.int64Value ?? 0
-        tasks[idx].downloaded = (status["downloaded"] as? NSNumber)?.int64Value ?? 0
-        tasks[idx].peers = (status["peers"] as? Int) ?? 0
-        tasks[idx].rate = (status["rate"] as? NSNumber)?.int64Value ?? 0
-        if let v = status["paused"] as? Bool { tasks[idx].paused = v }
-
+        if let v = status["total"] as? NSNumber { tasks[idx].total = v.int64Value }
+        if let v = status["downloaded"] as? NSNumber { tasks[idx].downloaded = v.int64Value }
+        if let v = status["peers"] as? Int { tasks[idx].peers = v }
+        if let v = status["rate"] as? NSNumber { tasks[idx].rate = v.int64Value }
+        // 暂停状态：用户点击后 1.5 秒内忽略旧快照，避免按钮闪变
+        if let v = status["paused"] as? Bool {
+            if let until = pauseIntentUntil[taskId], Date() < until {
+                // 保留本地意图
+            } else {
+                tasks[idx].paused = v
+            }
+        }
         if tasks[idx].hasMetadata, !tasks[idx].selectionApplied {
             applySelectionIfNeeded(taskId: taskId)
         }
-
+        updateHints(idx: idx)
         // 完成判定：state 4 finished / 5 seeding
         let finished = (tasks[idx].state == 4 || tasks[idx].state == 5)
         if finished, !tasks[idx].completed {
             tasks[idx].completed = true
-            BtTaskStore.shared.update(id: taskId) { $0.completed = true }
+            tasks[idx].hint = ""
+            BtTaskStore.shared.update(id: taskId) {
+                $0.completed = true
+                $0.paused = false
+            }
             BtBridge.requestSaveResume(taskId)
-            DiagnosticsLog.write("[BT] 任务完成 " + tasks[idx].name)
+            let name = tasks[idx].name
+            let size = Self.sizeText(tasks[idx].total)
+            DiagnosticsLog.write("[BT] 任务完成 " + name)
+            CompletionFeedback.playCompletionSound()
+            CompletionFeedback.notifyCompleted(title: name, sizeText: size)
+        }
+    }
+
+    private func updateHints(idx: Int) {
+        let taskId = tasks[idx].id
+        let now = Date()
+        if tasks[idx].completed || tasks[idx].paused {
+            tasks[idx].hint = ""
+            progressTrack[taskId] = (tasks[idx].downloaded, tasks[idx].state, now)
+            return
+        }
+        if !tasks[idx].hasMetadata {
+            progressTrack.removeValue(forKey: taskId)
+            let since = metadataWaitSince[taskId] ?? tasks[idx].addedAt
+            let waited = now.timeIntervalSince(since)
+            if waited > 60 {
+                if tasks[idx].peers == 0 {
+                    tasks[idx].hint = "暂无可用源：已等待 \(Int(waited)) 秒未获取到元数据（可点重试）"
+                } else {
+                    tasks[idx].hint = "已连接 peer 但未获取到元数据（可点重试）"
+                }
+            } else {
+                tasks[idx].hint = ""
+            }
+            return
+        }
+        if tasks[idx].rate > 0 {
+            tasks[idx].hint = ""
+            progressTrack[taskId] = (tasks[idx].downloaded, tasks[idx].state, now)
+            return
+        }
+        if let t = progressTrack[taskId],
+           t.downloaded == tasks[idx].downloaded, t.state == tasks[idx].state {
+            let idle = now.timeIntervalSince(t.at)
+            if idle > 45 {
+                tasks[idx].hint = "等待数据：已 \(Int(idle)) 秒无进展（源较慢或暂无可用 peer）"
+            }
+        } else {
+            tasks[idx].hint = ""
+            progressTrack[taskId] = (tasks[idx].downloaded, tasks[idx].state, now)
         }
     }
 
@@ -414,6 +523,11 @@ final class BtEngine: ObservableObject {
     static func isPlayable(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v")
+    }
+
+    static func isUnsupportedVideo(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ["mkv", "ts", "m2ts", "avi", "mov", "wmv", "flv", "rmvb", "webm"].contains(ext)
     }
 
     static func sizeText(_ value: Int64) -> String {

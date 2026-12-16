@@ -18,6 +18,8 @@ struct BtTaskRecord: Codable, Identifiable, Equatable {
     var hasMetadata: Bool = false
     var addedAt: Date = Date()
     var lastPlayedAt: Date?
+    /// 是否由用户手动暂停（可选以兼容旧 tasks.json）
+    var paused: Bool? = nil
 }
 
 /// 任务记录持久化（Documents/BtCache/tasks.json）
