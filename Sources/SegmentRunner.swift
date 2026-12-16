@@ -29,6 +29,8 @@ struct SegmentJobState: Codable {
     var pendingParse: Bool? = nil
     /// 该产物由「不同编码参数」的片段合并而成（播放可尝试，但不能转 MP4）
     var mixedParams: Bool? = nil
+    /// 每个分片内容的 SHA-256（key = 分片索引字符串），用于重复片段广告判定
+    var segmentHashes: [String: String]? = nil
 }
 
 /// 分片下载引擎：后台 URLSession + 全局 8 / 每任务 4 并发 + 断点续传
@@ -376,6 +378,14 @@ final class SegmentRunner: NSObject, ObservableObject {
         try? data.write(to: dir.appendingPathComponent("state.json"), options: .atomic)
     }
 
+    private func recordSegmentHash(jobId: String, index: Int, hash: String) {
+        guard var job = jobs[jobId], !hash.isEmpty else { return }
+        var map = job.segmentHashes ?? [:]
+        map[String(index)] = hash
+        job.segmentHashes = map
+        jobs[jobId] = job
+    }
+
     private func markCompleted(jobId: String, index: Int, bytes: Int64) {
         guard var job = jobs[jobId] else { return }
         if !job.completed.contains(index) {
@@ -414,20 +424,23 @@ final class SegmentRunner: NSObject, ObservableObject {
         guard let dir = dirs[jobId], var job = jobs[jobId] else { return }
         DiagnosticsLog.write("[5 分片完成] \(job.completed.count)/\(job.segmentURLs.count) 累计=\(jobBytes[jobId] ?? 0)B 目录=\(dir.lastPathComponent)")
 
-        // 断点插入内容识别（S1 默认；S2 可选剔除换密钥的区间）
-        if let discontinuities = job.discontinuities, !discontinuities.isEmpty {
-            let dropKeyChanged = UserDefaults.standard.bool(forKey: AdFilter.dropKeyChangedKey)
-            let useFingerprint = UserDefaults.standard.bool(forKey: AdFilter.fingerprintKey)
-            let result = AdFilter.analyze(state: job, dir: dir, dropKeyChanged: dropKeyChanged, useFingerprint: useFingerprint)
-            job.excluded = result.excluded.isEmpty ? nil : result.excluded
-            jobs[jobId] = job
-            persist(jobId)
-            if result.excluded.isEmpty {
-                DiagnosticsLog.write("[5 断点] 检出 \(discontinuities.count) 处断点，未发现插入内容")
-            } else {
-                DiagnosticsLog.write("[5 断点] 剔除 \(result.excluded.count) 个分片：\(result.descriptions.joined(separator: "，"))")
-                excludedNotice = "已剔除 \(result.excluded.count) 个分片（广告段）"
+        // 插入内容识别：S1/S2 断点参数；S3 重复片段（重复投放的同参数广告）
+        let dropKeyChanged = UserDefaults.standard.bool(forKey: AdFilter.dropKeyChangedKey)
+        let useFingerprint = UserDefaults.standard.bool(forKey: AdFilter.fingerprintKey)
+        let detectDuplicate = AdFilter.duplicateEnabled
+        let discCount = job.discontinuities?.count ?? 0
+        let result = AdFilter.analyze(state: job, dir: dir, dropKeyChanged: dropKeyChanged,
+                                      useFingerprint: useFingerprint, detectDuplicate: detectDuplicate)
+        job.excluded = result.excluded.isEmpty ? nil : result.excluded
+        jobs[jobId] = job
+        persist(jobId)
+        if result.excluded.isEmpty {
+            if discCount > 0 || detectDuplicate {
+                DiagnosticsLog.write("[5 断点] 断点=\(discCount) S3重复判定=\(detectDuplicate ? "开" : "关") 未发现插入内容")
             }
+        } else {
+            DiagnosticsLog.write("[5 断点] 剔除 \(result.excluded.count) 个分片：\(result.descriptions.joined(separator: "，"))")
+            excludedNotice = "已剔除 \(result.excluded.count) 个分片（广告段）"
         }
 
         do {
@@ -556,10 +569,13 @@ extension SegmentRunner: URLSessionDownloadDelegate {
                 let fileURL = dir.appendingPathComponent(String(format: "seg-%06d.ts", index))
                 try data.write(to: fileURL, options: .atomic)
                 let bytes = Int64(data.count)
+                // 记录分片内容哈希（用于重复片段广告判定）
+                let digest = MediaCrypto.sha256Hex(data)
 
                 await MainActor.run {
                     self.activeTasks.removeValue(forKey: downloadTask.taskIdentifier)
                     self.retries.removeValue(forKey: "\(jobId)#\(index)")
+                    self.recordSegmentHash(jobId: jobId, index: index, hash: digest)
                     self.markCompleted(jobId: jobId, index: index, bytes: bytes)
                     self.pump()
                 }

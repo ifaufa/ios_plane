@@ -1453,6 +1453,7 @@ struct EngineSettingsView: View {
         }()
     @State private var dropKeyChanged = UserDefaults.standard.bool(forKey: AdFilter.dropKeyChangedKey)
     @State private var adFingerprint = UserDefaults.standard.bool(forKey: AdFilter.fingerprintKey)
+    @State private var adDuplicate = (UserDefaults.standard.object(forKey: AdFilter.duplicateKey) as? Bool) ?? true
     @State private var writeStss = (UserDefaults.standard.object(forKey: "mp4WriteStss") as? Bool) ?? true
     @State private var useDirectMuxer = (UserDefaults.standard.object(forKey: "mp4UseDirectMuxer") as? Bool) ?? true
     @State private var fastStart = (UserDefaults.standard.object(forKey: "mp4FastStart") as? Bool) ?? false
@@ -1750,10 +1751,11 @@ struct EngineSettingsView: View {
                     Section {
                         Toggle("断点处换密钥的分片也剔除（S2）", isOn: $dropKeyChanged)
                         Toggle("判定模式升级为编码参数指纹（S1）", isOn: $adFingerprint)
+                        Toggle("重复片段判定（S3：剔除重复投放的广告分片）", isOn: $adDuplicate)
                     } header: {
                         Text("广告段处理")
                     } footer: {
-                        Text("默认按分辨率判定插入片段；开启「指纹」后改为比对 SPS/PPS 编码参数，可识别分辨率相同但编码器不同的广告段；S2 会一并剔除断点处更换密钥的片段。剔除结果会在下载完成时提示。")
+                        Text("默认按分辨率判定插入片段；开启「指纹」后改为比对 SPS/PPS 编码参数，可识别分辨率相同但编码器不同的广告段；S2 会一并剔除断点处更换密钥的片段；S3 会对分片内容做哈希比对，剔除重复出现的同内容广告片段（同分辨率同编码参数也适用，默认开）。剔除结果会在下载完成时提示。")
                     }
                     Section {
                         Toggle("下载完成提示音", isOn: $completionSound)
@@ -1826,6 +1828,7 @@ struct EngineSettingsView: View {
                         UserDefaults.standard.set(maxTasks, forKey: DownloadManager.maxConcurrentKey)
                         UserDefaults.standard.set(dropKeyChanged, forKey: AdFilter.dropKeyChangedKey)
                         UserDefaults.standard.set(adFingerprint, forKey: AdFilter.fingerprintKey)
+                        UserDefaults.standard.set(adDuplicate, forKey: AdFilter.duplicateKey)
                         UserDefaults.standard.set(writeStss, forKey: "mp4WriteStss")
                         UserDefaults.standard.set(useDirectMuxer, forKey: "mp4UseDirectMuxer")
                         UserDefaults.standard.set(fastStart, forKey: "mp4FastStart")

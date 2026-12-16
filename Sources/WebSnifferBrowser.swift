@@ -208,15 +208,46 @@ final class BrowserModel: NSObject, ObservableObject {
         }
     }
 
-    /// 页面加载完成后，套用该站点的点选屏蔽规则
+    /// 汇总某站点规则（兼容 www / 无 www）
+    func overlayRulesForHost(_ host: String) -> [String] {
+        guard !host.isEmpty else { return [] }
+        var hosts = [host]
+        if host.lowercased().hasPrefix("www.") {
+            hosts.append(String(host.dropFirst(4)))
+        } else {
+            hosts.append("www." + host)
+        }
+        var result: [String] = []
+        for h in hosts {
+            for rule in OverlayRulesStore.rules(for: h) where !result.contains(rule) {
+                result.append(rule)
+            }
+        }
+        return result
+    }
+
+    /// 套用该站点的点选屏蔽规则（页面加载完成后的兜底；正常已由 documentStart + 按需请求提前生效）
     func applyOverlayRules(for view: WKWebView, host: String) {
         guard !host.isEmpty else { return }
-        let rules = OverlayRulesStore.rules(for: host)
+        let rules = overlayRulesForHost(host)
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let text = String(data: data, encoding: .utf8) else { return }
         view.evaluateJavaScript("window.__hgOverlaySetRules && window.__hgOverlaySetRules(\(text));")
         if !rules.isEmpty {
             DiagnosticsLog.write("[悬浮窗] 本站规则 " + String(rules.count) + " 条 @" + host)
+        }
+    }
+
+    /// 响应页面脚本请求：按当前 host 回传最新规则（尽早生效，不等 didFinish）
+    private func respondOverlayRules(host: String, to view: WKWebView) {
+        let rules = overlayRulesForHost(host)
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let rulesText = String(data: data, encoding: .utf8),
+              let hostData = try? JSONSerialization.data(withJSONObject: [host]),
+              let hostArrayText = String(data: hostData, encoding: .utf8) else { return }
+        let js = "window.__hgOverlaySetRulesForHost && window.__hgOverlaySetRulesForHost((\(hostArrayText))[0], \(rulesText));"
+        DispatchQueue.main.async {
+            view.evaluateJavaScript(js)
         }
     }
 
@@ -289,10 +320,11 @@ final class BrowserModel: NSObject, ObservableObject {
         controller.add(self, name: "sniff")
         controller.add(self, name: "followPick")
         controller.add(self, name: "overlayPick")
+        controller.add(self, name: "overlayRulesRequest")
 
-        let overlay = BrowserOverlayBlocker.script(rules: [])
+        let overlay = BrowserOverlayBlocker.script(rulesByHost: OverlayRulesStore.all)
         controller.addUserScript(WKUserScript(source: overlay,
-                                              injectionTime: .atDocumentEnd,
+                                              injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true))
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -1050,6 +1082,13 @@ extension BrowserModel: WKScriptMessageHandler {
             DispatchQueue.main.async { self.onOverlayPick?(text) }
             return
         }
+        if message.name == "overlayRulesRequest" {
+            let host = (message.body as? String) ?? ""
+            if let view = message.webView {
+                respondOverlayRules(host: host, to: view)
+            }
+            return
+        }
         guard message.name == "sniff", let url = message.body as? String else { return }
         DispatchQueue.main.async {
             if Self.isSubtitleURL(url) {
@@ -1324,7 +1363,7 @@ struct WebSnifferBrowser: View {
         guard !host.isEmpty else { return }
         OverlayRulesStore.add(signature, host: host)
         lastOverlayRule = (host, signature)
-        let rules = OverlayRulesStore.rules(for: host)
+        let rules = model.overlayRulesForHost(host)
         pushOverlayRules(rules)
         showUndoOverlay = true
         Task { @MainActor in
@@ -1342,7 +1381,7 @@ struct WebSnifferBrowser: View {
             return
         }
         OverlayRulesStore.remove(signature: last.1, host: last.0)
-        pushOverlayRules(OverlayRulesStore.rules(for: last.0))
+        pushOverlayRules(model.overlayRulesForHost(last.0))
         lastOverlayRule = nil
         showUndoOverlay = false
         showToast("已撤销上一次屏蔽")
