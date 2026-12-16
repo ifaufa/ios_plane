@@ -39,21 +39,21 @@ final class BtPlaybackCoordinator: ObservableObject {
 
     private init() {}
 
-    static func key(_ taskId: String, _ fileIndex: Int) -> String {
+    nonisolated static func key(_ taskId: String, _ fileIndex: Int) -> String {
         "\(taskId)/\(fileIndex)"
     }
 
     func readyPrep(taskId: String, fileIndex: Int) -> Prep? {
-        readiness[key(taskId, fileIndex)]
+        readiness[Self.key(taskId, fileIndex)]
     }
 
     func isReady(taskId: String, fileIndex: Int) -> Bool {
-        readiness[key(taskId, fileIndex)]?.phase == .ready
+        readiness[Self.key(taskId, fileIndex)]?.phase == .ready
     }
 
     /// 点击播放按钮：开始准备（不关闭弹层；由 UI 监听 prep.phase == .ready）
     func beginPlayback(taskId: String, fileIndex: Int, title: String) {
-        let k = key(taskId, fileIndex)
+        let k = Self.key(taskId, fileIndex)
         if isReady(taskId: taskId, fileIndex: fileIndex) {
             prep = Prep(taskId: taskId, fileIndex: fileIndex, title: title,
                         phase: .ready, progress: 1.0, detail: "首段已就绪")
@@ -66,20 +66,22 @@ final class BtPlaybackCoordinator: ObservableObject {
         prep = initial
         readiness[k] = initial
         let job = Task { [weak self] in
-            await self?.prepare(taskId: taskId, fileIndex: fileIndex, title: title, silent: false)
+            guard let self else { return }
+            await self.prepare(taskId: taskId, fileIndex: fileIndex, title: title, silent: false)
         }
         jobs[k] = job
     }
 
     /// 元数据就绪后静默预取（只更新 readiness，不弹进度卡片）
     func autoPrefetch(taskId: String, fileIndex: Int, title: String) {
-        let k = key(taskId, fileIndex)
+        let k = Self.key(taskId, fileIndex)
         if let existing = jobs[k], !existing.isCancelled {
             if readiness[k]?.phase == .ready || isActivePhase(readiness[k]?.phase) { return }
         }
         if isReady(taskId: taskId, fileIndex: fileIndex) { return }
         let job = Task { [weak self] in
-            await self?.prepare(taskId: taskId, fileIndex: fileIndex, title: title, silent: true)
+            guard let self else { return }
+            await self.prepare(taskId: taskId, fileIndex: fileIndex, title: title, silent: true)
         }
         jobs[k] = job
     }
@@ -94,7 +96,7 @@ final class BtPlaybackCoordinator: ObservableObject {
     /// 取消当前弹窗中的准备
     func cancelPrep() {
         guard let p = prep else { return }
-        let k = key(p.taskId, p.fileIndex)
+        let k = Self.key(p.taskId, p.fileIndex)
         jobs[k]?.cancel()
         jobs.removeValue(forKey: k)
         let cancelled = Prep(taskId: p.taskId, fileIndex: p.fileIndex, title: p.title,
@@ -152,7 +154,7 @@ final class BtPlaybackCoordinator: ObservableObject {
                         silent: Bool) {
         let p = Prep(taskId: taskId, fileIndex: fileIndex, title: title,
                      phase: phase, progress: min(1, max(0, progress)), detail: detail)
-        readiness[key(taskId, fileIndex)] = p
+        readiness[Self.key(taskId, fileIndex)] = p
         let showingThis = (prep?.taskId == taskId && prep?.fileIndex == fileIndex)
         if !silent || showingThis {
             prep = p
@@ -169,8 +171,8 @@ final class BtPlaybackCoordinator: ObservableObject {
         let deadline = Date().addingTimeInterval(timeout)
         var lastFrac = -1.0
         while !Task.isCancelled {
-            let ready = BtBridge.readyBytesInRange(taskId, fileIndex: Int32(fileIndex),
-                                                   offset: start, length: len)
+            let ready = BtBridge.readyBytes(inRange: taskId, fileIndex: Int32(fileIndex),
+                                            offset: start, length: len)
             let frac = min(1.0, max(0.0, Double(ready) / Double(len)))
             if frac >= 1.0 { return true }
             if frac - lastFrac >= 0.01 || lastFrac < 0 {
