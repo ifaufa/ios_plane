@@ -17,6 +17,9 @@ struct AddDownloadView: View {
         NavigationStack {
             List {
                 editorSection
+                if !magnetLines.isEmpty {
+                    magnetSection
+                }
                 if !rows.isEmpty {
                     resultSection
                 }
@@ -49,6 +52,35 @@ struct AddDownloadView: View {
                 Text(unsupportedMessage)
             }
             .onAppear(perform: fillFromClipboard)
+        }
+    }
+
+    // MARK: - 磁力链接
+
+    private var magnetLines: [String] {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.lowercased().hasPrefix("magnet:") }
+    }
+
+    private var magnetSection: some View {
+        Section("磁力链接") {
+            Text("检测到 \(magnetLines.count) 个磁力链接")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("添加 \(magnetLines.count) 个磁力任务") {
+                BtEngine.shared.ensureStarted()
+                var added = 0
+                for line in magnetLines {
+                    if BtEngine.shared.add(magnet: line) != nil { added += 1 }
+                }
+                DiagnosticsLog.write("[BT] 从手动填写页添加磁力任务 \(added) 个")
+                hint = "已添加 \(added) 个磁力任务，可在首页菜单 →「磁力下载…」中查看"
+                text = ""
+            }
+            .disabled(magnetLines.isEmpty)
+        } footer: {
+            Text("磁力任务会先获取元数据，再选择文件下载/边下边播（详见 设置 → 磁力下载（BT））。")
         }
     }
 

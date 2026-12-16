@@ -140,6 +140,7 @@ final class BtPlaybackCoordinator: ObservableObject {
                                  createdAt: Date(),
                                  lastPosition: nil)
             DiagnosticsLog.write("[BT流] 开始播放 URL=\(url.absoluteString) 端口=\(port)")
+            BtEngine.shared.markPlayed(taskId: taskId)
             PlaybackStore.shared.open(video: item, url: url)
             PlaybackStore.shared.enterFullscreen()
         } catch {

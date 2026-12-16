@@ -292,7 +292,8 @@ static void bt_poll(void) {
                     @"downloaded": @((long long)st.total_wanted_done),
                     @"peers": @(st.num_peers),
                     @"rate": @((long long)st.download_rate),
-                    @"error": errText
+                    @"error": errText,
+                    @"paused": @(handle.is_paused())
                 };
                 void (^block)(NSString *, NSDictionary *) = BtBridge.onStatus;
                 if (block) {
@@ -361,11 +362,17 @@ static void (^_onLog)(NSString *) = nil;
             sp.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_forced);
             sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
             sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
-            sp.set_int(lt::settings_pack::connections_limit, 200);
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            int connLimit = (int)[ud integerForKey:@"bt.connectionsLimit"];
+            if (connLimit <= 0) { connLimit = 200; }
+            int maxActive = (int)[ud integerForKey:@"bt.maxActive"];
+            if (maxActive <= 0) { maxActive = 1; }
+            sp.set_int(lt::settings_pack::connections_limit, connLimit);
             sp.set_int(lt::settings_pack::connection_speed, 50);
-            sp.set_int(lt::settings_pack::active_downloads, 3);
-            sp.set_int(lt::settings_pack::active_seeds, 2);
-            sp.set_int(lt::settings_pack::active_limit, 8);
+            sp.set_int(lt::settings_pack::active_downloads, maxActive);
+            sp.set_int(lt::settings_pack::active_seeds, maxActive);
+            sp.set_int(lt::settings_pack::active_limit, std::max(4, maxActive * 2));
+            BTLog([NSString stringWithFormat:@"[BT] 连接上限=%d 并发任务=%d", connLimit, maxActive]);
             sp.set_int(lt::settings_pack::peer_connect_timeout, 15);
             sp.set_int(lt::settings_pack::handshake_timeout, 10);
             BTLog(@"[BT] 配置：TCP-only、固定端口 6881、UPnP/NAT-PMP 开、强制加密");
@@ -715,6 +722,46 @@ static void (^_onLog)(NSString *) = nil;
         } catch (...) {
             BTLog(@"[BT] 恢复任务未知异常");
         }
+    });
+}
+
++ (void)setPaused:(NSString *)taskId paused:(BOOL)paused {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    BOOL shouldPause = paused;
+    dispatch_async(gQueue, ^{
+        try {
+            auto it = gHandles.find(tid);
+            if (it == gHandles.end() || !it->second.is_valid()) { return; }
+            if (shouldPause) {
+                it->second.pause();
+            } else {
+                it->second.resume();
+            }
+            BTLog([NSString stringWithFormat:@"[BT] %@任务 %@",
+                   shouldPause ? @"暂停" : @"继续", taskId]);
+        } catch (...) {}
+    });
+}
+
++ (void)applyRuntimeSettings {
+    bt_ensure_queue();
+    dispatch_async(gQueue, ^{
+        if (!gSession) { return; }
+        try {
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            int connLimit = (int)[ud integerForKey:@"bt.connectionsLimit"];
+            if (connLimit <= 0) { connLimit = 200; }
+            int maxActive = (int)[ud integerForKey:@"bt.maxActive"];
+            if (maxActive <= 0) { maxActive = 1; }
+            lt::settings_pack sp;
+            sp.set_int(lt::settings_pack::connections_limit, connLimit);
+            sp.set_int(lt::settings_pack::active_downloads, maxActive);
+            sp.set_int(lt::settings_pack::active_seeds, maxActive);
+            sp.set_int(lt::settings_pack::active_limit, std::max(4, maxActive * 2));
+            gSession->apply_settings(sp);
+            BTLog([NSString stringWithFormat:@"[BT] 应用运行时设置：连接上限=%d 并发任务=%d", connLimit, maxActive]);
+        } catch (...) {}
     });
 }
 

@@ -39,6 +39,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 启动恢复任务（优先用 resume.dat，否则退回 magnet）
 + (void)addRestoredTask:(NSString *)taskId magnet:(NSString *)magnet;
 
+/// 暂停 / 继续任务
++ (void)setPaused:(NSString *)taskId paused:(BOOL)paused;
+/// 把设置页改动（连接上限/并发任务数）即时应用到当前 session
++ (void)applyRuntimeSettings;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -29,7 +29,9 @@ final class BtEngine: ObservableObject {
         var selected: Set<Int> = []
         var completed: Bool = false
         var selectionApplied: Bool = false
+        var paused: Bool = false
         var addedAt: Date = Date()
+        var lastPlayedAt: Date?
     }
 
     @Published var tasks: [TaskState] = []
@@ -70,6 +72,7 @@ final class BtEngine: ObservableObject {
             t.selected = Set(record.selected)
             t.completed = record.completed
             t.addedAt = record.addedAt
+            t.lastPlayedAt = record.lastPlayedAt
             t.files = record.files.map { FileInfo(id: $0.index, path: $0.path, size: $0.size, offset: $0.offset) }
             if record.pieceLength > 0, !record.files.isEmpty {
                 let layoutFiles = record.files.map {
@@ -96,6 +99,10 @@ final class BtEngine: ObservableObject {
         // 逐个恢复会话任务（优先 resume.dat，其次 magnet）
         for record in records {
             BtBridge.addRestoredTask(record.id, magnet: record.magnet)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.enforceCacheLimit()
         }
 
         // 退后台前保存 resume 与任务记录
@@ -146,7 +153,88 @@ final class BtEngine: ObservableObject {
         BtTaskStore.shared.upsert(record)
         BtBridge.addMagnet(text, taskId: id)
         DiagnosticsLog.write("[BT] 添加磁力 " + String(text.prefix(80)))
+        DispatchQueue.main.async { [weak self] in
+            self?.enforceCacheLimit()
+        }
         return id
+    }
+
+    func togglePause(id: String) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        let next = !tasks[idx].paused
+        tasks[idx].paused = next
+        BtBridge.setPaused(id, paused: next)
+        DiagnosticsLog.write("[BT] " + (next ? "暂停" : "继续") + "任务 " + id)
+    }
+
+    func markPlayed(taskId: String) {
+        guard let idx = tasks.firstIndex(where: { $0.id == taskId }) else { return }
+        tasks[idx].lastPlayedAt = Date()
+        BtTaskStore.shared.update(id: taskId) { $0.lastPlayedAt = Date() }
+    }
+
+    // MARK: - 缓存上限
+
+    static var cacheLimitBytes: Int64 {
+        let gb = UserDefaults.standard.integer(forKey: "bt.cacheLimitGB")
+        return Int64(gb > 0 ? gb : 5) * 1024 * 1024 * 1024
+    }
+
+    static var cacheLimitGB: Int {
+        let gb = UserDefaults.standard.integer(forKey: "bt.cacheLimitGB")
+        return gb > 0 ? gb : 5
+    }
+
+    private static func directorySize(_ dir: URL) -> Int64 {
+        var total: Int64 = 0
+        if let en = FileManager.default.enumerator(at: dir,
+                                                   includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                                   options: []) {
+            for case let url as URL in en {
+                if let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                   values.isRegularFile == true {
+                    total += Int64(values.fileSize ?? 0)
+                }
+            }
+        }
+        return total
+    }
+
+    /// 缓存超上限时：清理「已完成且最久未播放」的任务（正在播放/下载的绝不删）
+    func enforceCacheLimit() {
+        let root = BtLayoutStore.cacheRoot()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return }
+        var sizes: [String: Int64] = [:]
+        for url in entries {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if isDir { sizes[url.lastPathComponent] = Self.directorySize(url) }
+        }
+        var total = sizes.values.reduce(0, +)
+        let limit = Self.cacheLimitBytes
+        guard total > limit else { return }
+        var candidates = tasks.filter { task in
+            guard task.completed else { return false }
+            if BtPlaybackCoordinator.shared.prep?.taskId == task.id { return false }
+            return true
+        }
+        candidates.sort { a, b in
+            let at = a.lastPlayedAt ?? a.addedAt
+            let bt = b.lastPlayedAt ?? b.addedAt
+            return at < bt
+        }
+        var cleaned = 0
+        for task in candidates {
+            if total <= limit { break }
+            let size = sizes[task.id] ?? 0
+            remove(id: task.id)
+            total -= size
+            cleaned += 1
+            DiagnosticsLog.write("[BT] 缓存超限：清理已完成任务 " + task.name)
+        }
+        if cleaned > 0 {
+            DiagnosticsLog.write("[BT] 缓存清理完成 共 \(cleaned) 个，当前约 \(Self.sizeText(total))")
+        }
     }
 
     func remove(id: String) {
@@ -288,6 +376,7 @@ final class BtEngine: ObservableObject {
         tasks[idx].downloaded = (status["downloaded"] as? NSNumber)?.int64Value ?? 0
         tasks[idx].peers = (status["peers"] as? Int) ?? 0
         tasks[idx].rate = (status["rate"] as? NSNumber)?.int64Value ?? 0
+        if let v = status["paused"] as? Bool { tasks[idx].paused = v }
 
         if tasks[idx].hasMetadata, !tasks[idx].selectionApplied {
             applySelectionIfNeeded(taskId: taskId)
