@@ -776,14 +776,14 @@ enum FollowScout {
             guard lower.contains("og:description")
                     || lower.contains("name=\"description\"")
                     || lower.contains("name='description'") else { continue }
-            if let content = attributeValue("content", in: tag), !content.isEmpty {
+            if let content = metaAttributeValue("content", in: tag), !content.isEmpty {
                 return stripTags(content)
             }
         }
         return nil
     }
 
-    private static func attributeValue(_ name: String, in tag: String) -> String? {
+    private static func metaAttributeValue(_ name: String, in tag: String) -> String? {
         let pattern = name + "\\s*=\\s*[\"']([^\"']*)[\"']"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..<tag.endIndex, in: tag)),
