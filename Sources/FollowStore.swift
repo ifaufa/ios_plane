@@ -43,6 +43,16 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var episodePageMap: [Int: String]?
     /// 集号 → 直链写入时间（用于判断鉴权是否过期）
     var mediaAddedAt: [Int: Double]?
+    /// 是否识别为已完结（粘性：一旦识别保持，除非手动取消）
+    var isCompleted: Bool? = nil
+    /// 已完结总集数（从「全N集 / N集全 / N集已完结」解析）
+    var completionTotal: Int? = nil
+    /// 展示文案（如「已完结 · 全24集」）
+    var completionBadge: String? = nil
+    /// 首次识别为已完结的时间
+    var completedAt: Date? = nil
+    /// 用户手动取消完结标记后为 true（暂停自动识别，避免下次检查又标回）
+    var completionDismissed: Bool? = nil
 
     /// 直链有效期（秒）：带 auth 的地址通常 1 小时内失效，留余量
     static let mediaTTL: Double = 45 * 60
@@ -126,10 +136,32 @@ final class FollowStore: ObservableObject {
         persist()
     }
 
+    /// 手动取消完结标记：同时暂停自动识别，避免下次检查又标回来
+    func clearCompletion(id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].isCompleted = nil
+        items[index].completionTotal = nil
+        items[index].completionBadge = nil
+        items[index].completedAt = nil
+        items[index].completionDismissed = true
+        persist()
+        DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》手动取消完结标记")
+    }
+
+    /// 清除「手动取消」标记，恢复自动识别（下次检查可重新标完结）
+    func restoreCompletionDetection(id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].completionDismissed = nil
+        persist()
+        DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》恢复完结自动识别")
+    }
+
     /// 应用一次检查结果：更新页面集号/地址，并按"上次最新集+1…本次最新集"精确记录新增
     func apply(pageLatest: Int, newRange: [Int], urlChanged: [Int],
-               map: [Int: String], pageMap: [Int: String] = [:], id: UUID) {
+               map: [Int: String], pageMap: [Int: String] = [:],
+               completion: FollowScout.CompletionInfo? = nil, id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let oldLatest = items[index].latestEpisode
 
         if !map.isEmpty {
             var media = items[index].mediaMap ?? [:]
@@ -178,6 +210,28 @@ final class FollowStore: ObservableObject {
             }
             if let link = map[pageLatest], items[index].latestEpisodeURL == nil {
                 items[index].latestEpisodeURL = link
+            }
+        }
+
+        if let completion {
+            // 用户手动取消过自动识别 → 不再自动标完结
+            if !(items[index].completionDismissed ?? false) {
+                if completion.completed {
+                    if items[index].isCompleted != true {
+                        items[index].isCompleted = true
+                        items[index].completedAt = Date()
+                        let badge = completion.badge ?? "已完结"
+                        DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle
+                                             + "》识别为已完结（" + badge
+                                             + "，来源=" + completion.source + "）")
+                    }
+                    if let total = completion.totalEpisodes { items[index].completionTotal = total }
+                    if let badge = completion.badge { items[index].completionBadge = badge }
+                } else if items[index].isCompleted == true, pageLatest > oldLatest {
+                    // 粘性保持：完结后若页面又冒出新集，记录但不自动清除
+                    DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle
+                                         + "》已完结后检查到更多集（第" + String(pageLatest) + "集），保持完结标记")
+                }
             }
         }
 

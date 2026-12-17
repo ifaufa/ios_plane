@@ -190,6 +190,7 @@ final class FollowScheduler: ObservableObject {
                                  urlChanged: changed,
                                  map: result.episodeMap,
                                  pageMap: result.episodePages,
+                                 completion: result.completion,
                                  id: item.id)
 
         guard item.autoDownload || FeatureFlags.followAutoDownloadEnabled else { return }

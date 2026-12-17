@@ -14,6 +14,17 @@ enum FollowScout {
         var posterURL: String?
         /// 集号 → 剧集页面地址（JSON-LD / data-ep-id 得来）
         var episodePages: [Int: String] = [:]
+        /// 完结识别结果（标题/描述/含剧名邻近区；保守策略）
+        var completion: CompletionInfo? = nil
+    }
+
+    /// 完结识别结果（标题/描述/含剧名邻近区；保守策略）
+    struct CompletionInfo {
+        var completed: Bool
+        var totalEpisodes: Int?
+        var badge: String?
+        var source: String
+        static let none = CompletionInfo(completed: false, totalEpisodes: nil, badge: nil, source: "")
     }
 
     enum Failure: String {
@@ -34,6 +45,8 @@ enum FollowScout {
         var userAgent: String?
         /// 集号 → 剧集页面地址（无直链时可打开浏览器）
         var episodePages: [Int: String] = [:]
+        /// 完结识别结果（可选）
+        var completion: CompletionInfo? = nil
     }
 
     /// 第三方解析/跳转域名（不是真实媒体地址）
@@ -128,11 +141,14 @@ enum FollowScout {
 
         let url = map[latest] ?? firstM3U8(in: text, base: pageURL)
         let cover = structured?.image ?? posterURL(in: text, base: pageURL)
+        let completion = detectCompletion(html: text, rawTitle: rawTitle, seriesTitle: series,
+                                          latest: latest, structuredEpisodes: structured?.episodes)
 
         DiagnosticsLog.write("[追更] 识别《" + series + "》最新第 " + String(latest) + " 集"
                              + " 直链=" + String(map.count)
                              + " 集页面=" + String(pages.count)
                              + (structured?.episodes != nil ? " JSONLD集数=" + String(structured!.episodes!) : "")
+                             + (completion.completed ? " 完结=" + (completion.badge ?? "已完结") : "")
                              + (url == nil ? "（未找到直链）" : ""))
         return Scout(seriesTitle: series,
                      latestEpisode: latest,
@@ -140,7 +156,8 @@ enum FollowScout {
                      pageURL: pageURL,
                      episodeMap: map,
                      posterURL: cover,
-                     episodePages: pages)
+                     episodePages: pages,
+                     completion: completion.completed ? completion : nil)
     }
 
     static func check(_ item: FollowItem,
@@ -207,16 +224,22 @@ enum FollowScout {
             return Check(latest: item.latestEpisode, url: nil, ok: false, failure: .parseEmpty)
         }
         let episodeURL = map[latest] ?? firstM3U8(in: html, base: url) ?? item.mediaURL(latest)
+        let effectiveLatest = max(latest, item.latestEpisode)
+        let rawTitle = structured?.name ?? pageTitle(from: html) ?? item.seriesTitle
+        let completion = detectCompletion(html: html, rawTitle: rawTitle, seriesTitle: item.seriesTitle,
+                                          latest: effectiveLatest, structuredEpisodes: structured?.episodes)
         DiagnosticsLog.write("[追更] 解析 最新=" + String(latest)
                              + " 直链=" + String(map.count) + " 集页面=" + String(pages.count)
-                             + (structured?.episodes != nil ? " JSONLD集数=" + String(structured!.episodes!) : ""))
-        return Check(latest: max(latest, item.latestEpisode),
+                             + (structured?.episodes != nil ? " JSONLD集数=" + String(structured!.episodes!) : "")
+                             + (completion.completed ? " 完结=" + (completion.badge ?? "已完结") : ""))
+        return Check(latest: effectiveLatest,
                      url: episodeURL,
                      ok: true,
                      episodeMap: map,
                      cookies: fallbackCookies,
                      userAgent: fallbackUA,
-                     episodePages: pages)
+                     episodePages: pages,
+                     completion: completion.completed ? completion : nil)
     }
 
     private struct CoverCandidate {
@@ -630,6 +653,157 @@ enum FollowScout {
     }
 
     // MARK: - 工具
+
+    // MARK: - 完结识别（保守策略：标题 / 描述 / 含剧名邻近区）
+
+    private static func detectCompletion(html: String, rawTitle: String?, seriesTitle: String?,
+                                         latest: Int, structuredEpisodes: Int?) -> CompletionInfo {
+        let titleText = rawTitle ?? ""
+        if let hit = completionHit(in: titleText) {
+            return finalizeCompletion(hit, latest: latest,
+                                      structuredEpisodes: structuredEpisodes, source: "title")
+        }
+        if let desc = metaDescription(in: html) {
+            if let hit = completionHit(in: desc) {
+                return finalizeCompletion(hit, latest: latest,
+                                          structuredEpisodes: structuredEpisodes, source: "desc")
+            }
+        }
+        // 含剧名邻近区（可见文本中，剧名 ±16 字内出现完结标记）
+        let names = [seriesTitle, rawTitle]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        if !names.isEmpty {
+            let plain = normalizeForMatch(visibleText(in: html))
+            for name in names {
+                let key = normalizeForMatch(name)
+                guard key.count >= 2 else { continue }
+                var searchStart = plain.startIndex
+                var checked = 0
+                while checked < 6, let range = plain.range(of: key, range: searchStart..<plain.endIndex) {
+                    checked += 1
+                    let lo = plain.index(range.lowerBound, offsetBy: -16, limitedBy: plain.startIndex) ?? plain.startIndex
+                    let hi = plain.index(range.upperBound, offsetBy: 16, limitedBy: plain.endIndex) ?? plain.endIndex
+                    let snippet = String(plain[lo..<hi])
+                    if let hit = completionHit(in: snippet) {
+                        let result = finalizeCompletion(hit, latest: latest,
+                                                        structuredEpisodes: structuredEpisodes, source: "nearTitle")
+                        if result.completed { return result }
+                    }
+                    searchStart = range.upperBound
+                }
+            }
+        }
+        return .none
+    }
+
+    private static func finalizeCompletion(_ hit: (total: Int?, matched: String),
+                                           latest: Int, structuredEpisodes: Int?,
+                                           source: String) -> CompletionInfo {
+        var total = hit.total
+        if let total {
+            // 页面最新集超过标称总集数：冲突，宁可不标
+            if latest > total { return .none }
+        } else if let se = structuredEpisodes, se > 0, se >= latest {
+            total = se
+        }
+        let badge: String
+        if let total {
+            badge = "已完结 · 全\(total)集"
+        } else {
+            badge = "已完结"
+        }
+        return CompletionInfo(completed: true, totalEpisodes: total, badge: badge, source: source)
+    }
+
+    /// 返回 (数字总集数, 命中文本)；无数字的“已完结” total = nil
+    private static func completionHit(in text: String) -> (total: Int?, matched: String)? {
+        let s = normalizeForMatch(text)
+        guard !s.isEmpty else { return nil }
+        let patterns: [(String, Bool)] = [
+            ("全\\s*(\\d{1,4})\\s*集", true),
+            ("(\\d{1,4})\\s*集\\s*全", true),
+            ("(\\d{1,4})\\s*集\\s*已?完结", true),
+            ("已\\s*完\\s*结", false)
+        ]
+        for (pattern, needsNumber) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let fullRange = NSRange(s.startIndex..<s.endIndex, in: s)
+            if needsNumber {
+                if let m = regex.firstMatch(in: s, range: fullRange),
+                   m.numberOfRanges > 1,
+                   let r = Range(m.range(at: 1), in: s),
+                   let n = Int(s[r]), n > 0 {
+                    let matched = Range(m.range(at: 0), in: s).map { String(s[$0]) } ?? "全\(n)集"
+                    return (n, matched)
+                }
+            } else if regex.firstMatch(in: s, range: fullRange) != nil {
+                return (nil, "已完结")
+            }
+        }
+        return nil
+    }
+
+    /// 全角数字/空格归一化 + 空白折叠
+    private static func normalizeForMatch(_ raw: String) -> String {
+        var out = ""
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0xFF10...0xFF19: // 全角 0-9
+                if let v = UnicodeScalar(scalar.value - 0xFF10 + 0x30) {
+                    out.append(Character(v))
+                }
+            case 0x3000, 0x00A0:
+                out.append(" ")
+            default:
+                out.append(Character(scalar))
+            }
+        }
+        return out.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 提取 meta description / og:description
+    private static func metaDescription(in html: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "<meta\\b[^>]*>", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        for match in regex.matches(in: html, range: range) {
+            guard let r = Range(match.range, in: html) else { continue }
+            let tag = String(html[r])
+            let lower = tag.lowercased()
+            guard lower.contains("og:description")
+                    || lower.contains("name=\"description\"")
+                    || lower.contains("name='description'") else { continue }
+            if let content = attributeValue("content", in: tag), !content.isEmpty {
+                return stripTags(content)
+            }
+        }
+        return nil
+    }
+
+    private static func attributeValue(_ name: String, in tag: String) -> String? {
+        let pattern = name + "\\s*=\\s*[\"']([^\"']*)[\"']"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..<tag.endIndex, in: tag)),
+              match.numberOfRanges > 1,
+              let r = Range(match.range(at: 1), in: tag) else { return nil }
+        return String(tag[r])
+    }
+
+    /// 可见文本：标签替换为空格，避免相邻元素文本粘连造成邻近区误判
+    private static func visibleText(in html: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "<[^>]+>", options: [.dotMatchesLineSeparators]) else {
+            return html
+        }
+        let plain = regex.stringByReplacingMatches(in: html,
+                                                   range: NSRange(html.startIndex..<html.endIndex, in: html),
+                                                   withTemplate: " ")
+        return plain.replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&#160;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
 
     private static func stripTags(_ html: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: "<[^>]+>", options: [.dotMatchesLineSeparators]) else {

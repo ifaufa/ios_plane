@@ -96,6 +96,17 @@ struct FollowListView: View {
                         .background(Color.red.opacity(0.85), in: Capsule())
                         .foregroundStyle(.white)
                 }
+                if item.isCompleted == true {
+                    Text(item.completionBadge ?? "已完结")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.green.opacity(0.16), in: Capsule())
+                        .overlay(Capsule().stroke(Color.green.opacity(0.45), lineWidth: 0.6))
+                        .foregroundStyle(Color.green)
+                        .accessibilityLabel(item.completionBadge ?? "已完结")
+                }
                 Spacer()
                 if !item.enabled {
                     Text("已暂停")
@@ -190,6 +201,19 @@ struct FollowListView: View {
             }
         }
         .contextMenu {
+            if item.isCompleted == true {
+                Button {
+                    store.clearCompletion(id: item.id)
+                } label: {
+                    Label("取消完结标记", systemImage: "xmark.seal")
+                }
+            } else if item.completionDismissed == true {
+                Button {
+                    store.restoreCompletionDetection(id: item.id)
+                } label: {
+                    Label("恢复完结识别", systemImage: "arrow.clockwise.circle")
+                }
+            }
             Button {
                 store.update(id: item.id) { $0.enabled.toggle() }
             } label: {
@@ -519,6 +543,11 @@ struct FollowConfirmSheet: View {
                     TextField("剧名", text: $title)
                     TextField("最新集号", text: $episode)
                         .keyboardType(.numberPad)
+                    if let completion = scout.completion, completion.completed {
+                        Label(completion.badge ?? "已完结", systemImage: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
                 }
                 Section {
                     if urlText.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -613,6 +642,12 @@ struct FollowConfirmSheet: View {
         item.cookies = scout.cookies
         item.userAgent = scout.userAgent
         item.coverURL = posterURL
+        if let completion = scout.completion, completion.completed {
+            item.isCompleted = true
+            item.completionTotal = completion.totalEpisodes
+            item.completionBadge = completion.badge
+            item.completedAt = Date()
+        }
         // 先在"列表页封面暂存池"里找（blob 封面只能这样拿）
         if let pooled = FollowCoverPool.shared.take(title: item.seriesTitle,
                                                     pageURL: scout.pageURL.absoluteString,
