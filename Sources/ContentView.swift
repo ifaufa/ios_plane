@@ -800,39 +800,45 @@ struct ContentView: View {
                 withAnimation(.easeInOut(duration: 0.18)) { toggleCollapsed(group) }
             }
         } label: {
-            HStack(spacing: 8) {
-                if selectionMode {
-                    Image(systemName: isAllSelected(group) ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(isAllSelected(group) ? Color.accentColor : .secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 8) {
+                    if selectionMode {
+                        Image(systemName: isAllSelected(group) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isAllSelected(group) ? Color.accentColor : .secondary)
+                            .font(.caption)
+                    } else {
+                        Image(systemName: isCollapsed(group) ? "chevron.right" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 3)
+                    }
+                    Text(group.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    Text(groupStats(group))
                         .font(.caption)
-                } else {
-                    Image(systemName: isCollapsed(group) ? "chevron.right" : "chevron.down")
-                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
-                }
-                Text(group.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(groupStats(group))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                let duplicates = duplicateEpisodeCount(group)
-                if duplicates > 0 {
-                    Text("重复 \(duplicates)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                // 仅在折叠时提示：展开后每行都有红字，无需重复
-                if isCollapsed(group) {
-                    let unhealthy = group.items.filter { library.health($0) != .ok }.count
-                    if unhealthy > 0 {
-                        Label("\(unhealthy) 缺失", systemImage: "exclamationmark.triangle.fill")
+                        .lineLimit(1)
+                    let duplicates = duplicateEpisodeCount(group)
+                    if duplicates > 0 {
+                        Text("重复 \(duplicates)")
                             .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    // 仅在折叠时提示：展开后每行都有红字，无需重复
+                    if isCollapsed(group) {
+                        let unhealthy = group.items.filter { library.health($0) != .ok }.count
+                        if unhealthy > 0 {
+                            Label("\(unhealthy) 缺失", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .labelStyle(.titleAndIcon)
+                        }
                     }
                 }
             }
@@ -1440,6 +1446,7 @@ struct EngineSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var segmentEnabled =
         (UserDefaults.standard.string(forKey: DownloadManager.engineKey) ?? "segment") == "segment"
+    @State private var adaptivePerTask = UserDefaults.standard.bool(forKey: SegmentRunner.adaptiveKey)
     @State private var perTask =
         max(2, UserDefaults.standard.integer(forKey: SegmentRunner.perTaskKey) > 0
             ? UserDefaults.standard.integer(forKey: SegmentRunner.perTaskKey) : 8)
@@ -1555,24 +1562,25 @@ struct EngineSettingsView: View {
                 }
                 Section {
                     Toggle("打开浏览器时使用默认网址", isOn: $defaultURLsEnabled)
-                    ForEach(0..<3, id: \.self) { index in
-                        TextField("默认网址 \(index + 1)（可留空）", text: Binding(
-                            get: { index < defaultURLFields.count ? defaultURLFields[index] : "" },
-                            set: { value in
-                                while defaultURLFields.count < 3 { defaultURLFields.append("") }
-                                defaultURLFields[index] = value
-                                BrowserDefaults.setURLs(defaultURLFields)
-                            }
-                        ))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .disabled(!defaultURLsEnabled)
+                    if defaultURLsEnabled {
+                        ForEach(0..<3, id: \.self) { index in
+                            TextField("默认网址 \(index + 1)（可留空）", text: Binding(
+                                get: { index < defaultURLFields.count ? defaultURLFields[index] : "" },
+                                set: { value in
+                                    while defaultURLFields.count < 3 { defaultURLFields.append("") }
+                                    defaultURLFields[index] = value
+                                    BrowserDefaults.setURLs(defaultURLFields)
+                                }
+                            ))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        }
                     }
                 } header: {
                     Text("浏览器默认打开网址")
                 } footer: {
-                    Text("最多 3 个；开启后每次打开内置浏览器会清空旧页签并按顺序各开一个页签。这些页签的地址栏与页签标题不显示真实地址（长按地址栏 3 秒可临时查看），且不写入历史记录。")
+                    Text("最多 3 个；开启后显示输入框，每次打开内置浏览器会清空旧页签并按顺序各开一个页签；关闭时隐藏输入框且不会清空已填网址。这些页签的地址栏与页签标题不显示真实地址（长按地址栏 3 秒可临时查看），且不写入历史记录。")
                 }
                 Section {
                     NavigationLink {
@@ -1791,14 +1799,17 @@ struct EngineSettingsView: View {
                         Text("同时进行的下载任务数量（1–5），默认 5。任务越多越占带宽，弱网建议 2–3。")
                     }
                     Section {
+                        Toggle("自适应并发（自动调节每任务/全局）", isOn: $adaptivePerTask)
                         Picker("每任务", selection: $perTask) {
                             ForEach([2, 4, 6, 8, 10], id: \.self) { Text("\($0)").tag($0) }
                         }
+                        .disabled(adaptivePerTask)
                         Picker("全局", selection: $globalLimit) {
                             ForEach([4, 8, 12, 16, 20, 32], id: \.self) { Text("\($0)").tag($0) }
                         }
+                        .disabled(adaptivePerTask)
                     } footer: {
-                        Text("并发越高越快，但更耗电、更容易被源站限流；分片较大时还会增加内存占用。建议 8 / 20，网络好且源不限流时可用 10 / 32。\n\n最低可选 2 / 4：适合弱网或被限流时保稳，但仍走分片引擎（可续传），速度会明显慢于系统引擎。全局值小于每任务值时，实际以全局为准。")
+                        Text("并发越高越快，但更耗电、更容易被源站限流；分片较大时还会增加内存占用。建议 8 / 20，网络好且源不限流时可用 10 / 32。\n\n开启「自适应并发」后：每任务在 2–12、全局在 6–32 之间自动调节；遇到 429/503 等限流会降并发并退避（尊重 Retry-After），无失败且吞吐稳定时逐步提升；此时上方固定值不生效。\n\n最低可选 2 / 4：适合弱网或被限流时保稳，但仍走分片引擎（可续传），速度会明显慢于系统引擎。全局值小于每任务值时，实际以全局为准。")
                     }
                 }
                 Section {
@@ -1825,6 +1836,7 @@ struct EngineSettingsView: View {
                                                   forKey: DownloadManager.engineKey)
                         UserDefaults.standard.set(perTask, forKey: SegmentRunner.perTaskKey)
                         UserDefaults.standard.set(globalLimit, forKey: SegmentRunner.globalKey)
+                        UserDefaults.standard.set(adaptivePerTask, forKey: SegmentRunner.adaptiveKey)
                         UserDefaults.standard.set(maxTasks, forKey: DownloadManager.maxConcurrentKey)
                         UserDefaults.standard.set(dropKeyChanged, forKey: AdFilter.dropKeyChangedKey)
                         UserDefaults.standard.set(adFingerprint, forKey: AdFilter.fingerprintKey)

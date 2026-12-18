@@ -158,19 +158,29 @@ final class BtEngine: ObservableObject {
             return nil
         }
         ensureStarted()
-        // 纯 btih 磁力（没有 tr=）自动补公共 tracker，避免完全依赖 DHT
-        if !text.contains("tr=") {
+        // 纯 btih 磁力（没有 tr=）自动补公共 tracker，避免完全依赖 DHT；
+        // 实验开关：始终追加公共 tracker（即使磁力自带 tr=）
+        let alwaysAddTrackers = (UserDefaults.standard.object(forKey: "bt.exp.alwaysAddTrackers") as? Bool) ?? false
+        if !text.contains("tr=") || alwaysAddTrackers {
             let trackers = [
                 "udp://tracker.opentrackr.org:1337/announce",
                 "udp://open.stealth.si:80/announce",
                 "udp://tracker.torrent.eu.org:451/announce"
             ]
+            let lowerOriginal = text.lowercased()
+            var addedTrackers = 0
             for tracker in trackers {
-                if let encoded = tracker.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                    text += "&tr=" + encoded
-                }
+                let lowerTracker = tracker.lowercased()
+                if lowerOriginal.contains(lowerTracker) { continue }
+                guard let encoded = tracker.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { continue }
+                if lowerOriginal.contains(encoded.lowercased()) { continue }
+                text += "&tr=" + encoded
+                addedTrackers += 1
             }
-            DiagnosticsLog.write("[BT] 磁力未带 tracker，已自动补 " + String(trackers.count) + " 个公共 tracker")
+            if addedTrackers > 0 {
+                DiagnosticsLog.write("[BT] " + (alwaysAddTrackers ? "始终追加" : "磁力未带 tracker，已自动补")
+                                     + " " + String(addedTrackers) + " 个公共 tracker")
+            }
         }
         let id = UUID().uuidString
         let now = Date()

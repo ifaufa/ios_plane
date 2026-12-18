@@ -147,7 +147,7 @@ struct FollowListView: View {
                         let isLatest = row.episode == available.last?.episode
                         let label = row.media != nil
                             ? "第\(row.episode)集" + (isLatest ? "（最新）" : "")
-                            : "第\(row.episode)集 · 浏览器"
+                            : "第\(row.episode)集·"
                         Button(label) {
                             if row.media != nil {
                                 download(item, episode: row.episode)
@@ -158,6 +158,9 @@ struct FollowListView: View {
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
                         .disabled(row.media == nil && row.page == nil)
+                        .accessibilityLabel(row.media != nil
+                                            ? "第\(row.episode)集" + (isLatest ? "，最新" : "")
+                                            : "第\(row.episode)集，该站未提供直链，点击用内置浏览器打开")
                     }
                     if available.count > 5 {
                         Text("另有 \(available.count - 5) 集")
@@ -167,7 +170,7 @@ struct FollowListView: View {
                     Spacer()
                 }
                 if available.contains(where: { $0.media == nil }) {
-                    Text("「· 浏览器」= 该站不提供直链，点击用内置浏览器打开该集（嗅探后可加入下载）")
+                    Text("「第N集·」= 该站未提供直链，点击用内置浏览器打开该集（嗅探到 m3u8 后可加入下载）")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }

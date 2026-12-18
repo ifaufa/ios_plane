@@ -53,6 +53,8 @@ static void bt_apply_user_paused(const std::string &tid, const lt::torrent_handl
             h.unset_flags(lt::torrent_flags::auto_managed);
             h.pause();
         }
+        int maxPeers = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"bt.exp.maxPeers"];
+        if (maxPeers > 0) { h.set_max_connections(maxPeers); }
     } catch (...) {}
 }
 
@@ -358,40 +360,50 @@ static void (^_onLog)(NSString *) = nil;
             gSaveRoot = save;
             lt::settings_pack sp;
             sp.set_int(lt::settings_pack::alert_mask, lt::alert_category::all);
-            // 第 2 轮速度优化：
-            //   · 只走 TCP（关闭 uTP）
-            //   · 固定端口 6881 + 打开 UPnP/NAT-PMP，争取入站连接
-            //   · 强制协议加密（避开明文 BT 被网络限速/DPI 干扰）
-            //   · 连接参数回到保守值，避免瞬时半开连接冲击 NAT
-            const int listenPort = 6881;
+            // 实验配置（设置 → 磁力下载（BT）→ 实验设置；默认保持原组合）
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            BOOL useUTP = [ud objectForKey:@"bt.exp.utp"] ? [ud boolForKey:@"bt.exp.utp"] : NO;
+            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 0;
+            BOOL useUPnP = [ud objectForKey:@"bt.exp.upnp"] ? [ud boolForKey:@"bt.exp.upnp"] : YES;
+            BOOL useDHT = [ud objectForKey:@"bt.exp.dht"] ? [ud boolForKey:@"bt.exp.dht"] : YES;
+            BOOL useLSD = [ud objectForKey:@"bt.exp.lsd"] ? [ud boolForKey:@"bt.exp.lsd"] : NO;
+            BOOL randomPort = [ud boolForKey:@"bt.exp.randomPort"];
+            int connSpeed = (int)[ud integerForKey:@"bt.exp.connectionSpeed"];
+            if (connSpeed <= 0) { connSpeed = 50; }
+            int maxPeers = (int)[ud integerForKey:@"bt.exp.maxPeers"];
+            int listenPort = randomPort ? (20000 + (int)(arc4random_uniform(20000))) : 6881;
             sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + std::to_string(listenPort));
-            BTLog([NSString stringWithFormat:@"[BT] 使用监听端口 %d", listenPort]);
-            sp.set_bool(lt::settings_pack::enable_dht, true);
-            sp.set_bool(lt::settings_pack::enable_lsd, false);
-            sp.set_bool(lt::settings_pack::enable_upnp, true);
-            sp.set_bool(lt::settings_pack::enable_natpmp, true);
-            sp.set_bool(lt::settings_pack::enable_outgoing_utp, false);
-            sp.set_bool(lt::settings_pack::enable_incoming_utp, false);
-            sp.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_forced);
-            sp.set_int(lt::settings_pack::in_enc_policy, lt::settings_pack::pe_forced);
+            sp.set_bool(lt::settings_pack::enable_dht, useDHT);
+            sp.set_bool(lt::settings_pack::enable_lsd, useLSD);
+            sp.set_bool(lt::settings_pack::enable_upnp, useUPnP);
+            sp.set_bool(lt::settings_pack::enable_natpmp, useUPnP);
+            sp.set_bool(lt::settings_pack::enable_outgoing_utp, useUTP);
+            sp.set_bool(lt::settings_pack::enable_incoming_utp, useUTP);
+            int encPolicy = encMode == 1 ? lt::settings_pack::pe_enabled
+                           : (encMode == 2 ? lt::settings_pack::pe_disabled : lt::settings_pack::pe_forced);
+            sp.set_int(lt::settings_pack::out_enc_policy, encPolicy);
+            sp.set_int(lt::settings_pack::in_enc_policy, encPolicy);
             sp.set_bool(lt::settings_pack::announce_to_all_trackers, true);
             sp.set_bool(lt::settings_pack::announce_to_all_tiers, true);
-            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
             int connLimit = (int)[ud integerForKey:@"bt.connectionsLimit"];
             if (connLimit <= 0) { connLimit = 200; }
             int maxActive = (int)[ud integerForKey:@"bt.maxActive"];
             if (maxActive <= 0) { maxActive = 1; }
             sp.set_int(lt::settings_pack::connections_limit, connLimit);
-            sp.set_int(lt::settings_pack::connection_speed, 50);
+            sp.set_int(lt::settings_pack::connection_speed, connSpeed);
             sp.set_int(lt::settings_pack::active_downloads, maxActive);
             sp.set_int(lt::settings_pack::active_seeds, maxActive);
             sp.set_int(lt::settings_pack::active_limit, std::max(4, maxActive * 2));
-            BTLog([NSString stringWithFormat:@"[BT] 连接上限=%d 并发任务=%d", connLimit, maxActive]);
             sp.set_int(lt::settings_pack::peer_connect_timeout, 15);
             sp.set_int(lt::settings_pack::handshake_timeout, 10);
-            BTLog(@"[BT] 配置：TCP-only、固定端口 6881、UPnP/NAT-PMP 开、强制加密");
+            BTLog([NSString stringWithFormat:@"[BT] 使用监听端口 %d 连接上限=%d 并发任务=%d 连接速率=%d",
+                   listenPort, connLimit, maxActive, connSpeed]);
+            BTLog([NSString stringWithFormat:@"[BT] 实验配置：uTP=%@ 加密=%ld(0强制/1优先/2关闭) UPnP=%@ DHT=%@ LSD=%@ 随机端口=%@ 每任务peer上限=%d",
+                   useUTP ? @"开" : @"关", (long)encMode, useUPnP ? @"开" : @"关",
+                   useDHT ? @"开" : @"关", useLSD ? @"开" : @"关",
+                   randomPort ? @"是" : @"否", maxPeers]);
             gSession = new lt::session(sp);
-            BTLog(@"[BT] session 已创建（TCP+DHT，随机端口）");
+            BTLog(@"[BT] session 已创建");
             bt_schedule_next();
         } catch (std::exception const &e) {
             BTLog([NSString stringWithFormat:@"[BT] start 异常: %s", e.what()]);
@@ -851,17 +863,43 @@ static void (^_onLog)(NSString *) = nil;
         if (!gSession) { return; }
         try {
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            BOOL useUTP = [ud objectForKey:@"bt.exp.utp"] ? [ud boolForKey:@"bt.exp.utp"] : NO;
+            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 0;
+            BOOL useUPnP = [ud objectForKey:@"bt.exp.upnp"] ? [ud boolForKey:@"bt.exp.upnp"] : YES;
+            BOOL useDHT = [ud objectForKey:@"bt.exp.dht"] ? [ud boolForKey:@"bt.exp.dht"] : YES;
+            BOOL useLSD = [ud objectForKey:@"bt.exp.lsd"] ? [ud boolForKey:@"bt.exp.lsd"] : NO;
+            int connSpeed = (int)[ud integerForKey:@"bt.exp.connectionSpeed"];
+            if (connSpeed <= 0) { connSpeed = 50; }
             int connLimit = (int)[ud integerForKey:@"bt.connectionsLimit"];
             if (connLimit <= 0) { connLimit = 200; }
             int maxActive = (int)[ud integerForKey:@"bt.maxActive"];
             if (maxActive <= 0) { maxActive = 1; }
+            int encPolicy = encMode == 1 ? lt::settings_pack::pe_enabled
+                           : (encMode == 2 ? lt::settings_pack::pe_disabled : lt::settings_pack::pe_forced);
             lt::settings_pack sp;
             sp.set_int(lt::settings_pack::connections_limit, connLimit);
+            sp.set_int(lt::settings_pack::connection_speed, connSpeed);
             sp.set_int(lt::settings_pack::active_downloads, maxActive);
             sp.set_int(lt::settings_pack::active_seeds, maxActive);
             sp.set_int(lt::settings_pack::active_limit, std::max(4, maxActive * 2));
+            sp.set_bool(lt::settings_pack::enable_outgoing_utp, useUTP);
+            sp.set_bool(lt::settings_pack::enable_incoming_utp, useUTP);
+            sp.set_int(lt::settings_pack::out_enc_policy, encPolicy);
+            sp.set_int(lt::settings_pack::in_enc_policy, encPolicy);
+            sp.set_bool(lt::settings_pack::enable_upnp, useUPnP);
+            sp.set_bool(lt::settings_pack::enable_natpmp, useUPnP);
+            sp.set_bool(lt::settings_pack::enable_dht, useDHT);
+            sp.set_bool(lt::settings_pack::enable_lsd, useLSD);
             gSession->apply_settings(sp);
-            BTLog([NSString stringWithFormat:@"[BT] 应用运行时设置：连接上限=%d 并发任务=%d", connLimit, maxActive]);
+            int maxPeers = (int)[ud integerForKey:@"bt.exp.maxPeers"];
+            if (maxPeers > 0) {
+                for (auto &pair : gHandles) {
+                    if (pair.second.is_valid()) { pair.second.set_max_connections(maxPeers); }
+                }
+            }
+            BTLog([NSString stringWithFormat:@"[BT] 应用运行时设置：连接上限=%d 连接速率=%d 并发任务=%d uTP=%@ 加密=%ld UPnP=%@ DHT=%@ LSD=%@ 每任务peer上限=%d（监听端口改动需重启 App）",
+                   connLimit, connSpeed, maxActive, useUTP ? @"开" : @"关", (long)encMode,
+                   useUPnP ? @"开" : @"关", useDHT ? @"开" : @"关", useLSD ? @"开" : @"关", maxPeers]);
         } catch (...) {}
     });
 }

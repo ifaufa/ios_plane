@@ -43,7 +43,13 @@ final class SegmentRunner: NSObject, ObservableObject {
 
     static let perTaskKey = "segments.perTask"
     static let globalKey = "segments.global"
+    /// 自适应并发（自动调节每任务/全局并发）
+    static let adaptiveKey = "segments.adaptiveConcurrency"
     static let maxRetry = 5
+
+    static var adaptiveEnabled: Bool {
+        UserDefaults.standard.bool(forKey: adaptiveKey)
+    }
 
     /// 每任务并发（可选 4/6/8/10，默认 8）
     static var perJobConcurrency: Int {
@@ -78,6 +84,17 @@ final class SegmentRunner: NSObject, ObservableObject {
     private var retries: [String: Int] = [:]          // "jobId#index" -> 次数
     private var keyCache: [String: Data] = [:]
     private var finishing: Set<String> = []
+
+    // 自适应并发状态
+    private var adaptivePerTask = 4
+    private var adaptiveGlobal = 12
+    private var adaptiveInitialized = false
+    private var adaptiveLastIncreaseAt = Date.distantPast
+    private var adaptiveCooldownUntil = Date.distantPast
+    private var adaptiveWindowStart = Date()
+    private var adaptiveWindowBytes: Int64 = 0
+    private var adaptiveWindowSuccess = 0
+    private var adaptiveLastSpeed: Double = 0
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: "com.local.planem3u8.segments")
@@ -327,19 +344,120 @@ final class SegmentRunner: NSObject, ObservableObject {
     // MARK: - 调度
 
     private func pump() {
-        guard activeTasks.count < Self.globalConcurrency else { return }
+        let adaptive = Self.adaptiveEnabled
+        if adaptive {
+            ensureAdaptiveInit()
+            let now = Date()
+            if now < adaptiveCooldownUntil {
+                let wait = adaptiveCooldownUntil.timeIntervalSince(now) + 0.1
+                if wait > 0.1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                        self?.pump()
+                    }
+                }
+                return
+            }
+        }
+        let globalLimit = adaptive ? adaptiveGlobal : Self.globalConcurrency
+        let perTaskLimit = adaptive ? adaptivePerTask : Self.perJobConcurrency
+        guard activeTasks.count < globalLimit else { return }
         for (id, job) in jobs where !job.paused && job.failure == nil {
             guard !finishing.contains(id) else { continue }
             let jobActive = activeTasks.values.filter { $0.jobId == id }.count
-            guard jobActive < Self.perJobConcurrency else { continue }
+            guard jobActive < perTaskLimit else { continue }
 
             let done = Set(job.completed)
             let pending = job.segmentURLs.indices.filter { !done.contains($0) && !isActive(id: id, index: $0) }
             for index in pending {
-                guard activeTasks.count < Self.globalConcurrency else { return }
-                guard activeTasks.values.filter({ $0.jobId == id }).count < Self.perJobConcurrency else { break }
+                guard activeTasks.count < globalLimit else { return }
+                guard activeTasks.values.filter({ $0.jobId == id }).count < perTaskLimit else { break }
                 startSegment(jobId: id, index: index, urlString: job.segmentURLs[index])
             }
+        }
+    }
+
+    // MARK: - 自适应并发
+
+    private func ensureAdaptiveInit() {
+        guard !adaptiveInitialized else { return }
+        adaptiveInitialized = true
+        adaptivePerTask = min(12, max(2, Self.perJobConcurrency))
+        adaptiveGlobal = min(32, max(4, Self.globalConcurrency))
+        adaptiveWindowStart = Date()
+        adaptiveWindowsReset()
+        DiagnosticsLog.write("[5 并发] 自适应初始化 每任务=\(adaptivePerTask) 全局=\(adaptiveGlobal)")
+    }
+
+    private func adaptiveWindowsReset() {
+        adaptiveWindowBytes = 0
+        adaptiveWindowSuccess = 0
+        adaptiveWindowStart = Date()
+    }
+
+    private func adaptiveNoteSuccess(bytes: Int64) {
+        guard Self.adaptiveEnabled else { return }
+        ensureAdaptiveInit()
+        adaptiveWindowSuccess += 1
+        adaptiveWindowBytes += bytes
+        adaptiveMaybeAdjust()
+    }
+
+    private func adaptiveMaybeAdjust() {
+        guard Self.adaptiveEnabled else { return }
+        ensureAdaptiveInit()
+        let now = Date()
+        if now < adaptiveCooldownUntil { return }
+        let elapsed = now.timeIntervalSince(adaptiveWindowStart)
+        guard elapsed >= 6.0 else { return }
+        let speed = Double(adaptiveWindowBytes) / max(0.2, elapsed)
+        if adaptiveWindowSuccess >= 3 {
+            if adaptiveLastSpeed > 0, speed < adaptiveLastSpeed * 0.80 {
+                let oldP = adaptivePerTask, oldG = adaptiveGlobal
+                adaptivePerTask = max(2, adaptivePerTask - 1)
+                adaptiveGlobal = max(6, adaptiveGlobal - 2)
+                adaptiveLastIncreaseAt = now
+                adaptiveLastSpeed = speed
+                DiagnosticsLog.write("[5 并发] 自适应 每任务 \(oldP)→\(adaptivePerTask) 全局 \(oldG)→\(adaptiveGlobal)（原因：吞吐下降）")
+            } else if now.timeIntervalSince(adaptiveLastIncreaseAt) >= 5.0 {
+                let oldP = adaptivePerTask, oldG = adaptiveGlobal
+                adaptivePerTask = min(12, adaptivePerTask + 1)
+                adaptiveGlobal = min(32, adaptiveGlobal + 2)
+                adaptiveLastIncreaseAt = now
+                adaptiveLastSpeed = speed
+                if oldP != adaptivePerTask || oldG != adaptiveGlobal {
+                    DiagnosticsLog.write("[5 并发] 自适应 每任务 \(oldP)→\(adaptivePerTask) 全局 \(oldG)→\(adaptiveGlobal)（原因：稳定提升）")
+                }
+            } else {
+                adaptiveLastSpeed = speed
+            }
+        } else {
+            adaptiveLastSpeed = 0
+        }
+        adaptiveWindowsReset()
+    }
+
+    private func adaptiveApplyPressure(status: Int, retryAfter: TimeInterval?) {
+        guard Self.adaptiveEnabled else { return }
+        ensureAdaptiveInit()
+        let now = Date()
+        if status == 429 || status == 503 {
+            let oldP = adaptivePerTask, oldG = adaptiveGlobal
+            adaptivePerTask = max(2, adaptivePerTask / 2)
+            adaptiveGlobal = max(6, Int(Double(adaptiveGlobal) * 0.75))
+            let wait = min(30.0, max(5.0, retryAfter ?? 10.0))
+            adaptiveCooldownUntil = now.addingTimeInterval(wait)
+            adaptiveLastSpeed = 0
+            adaptiveWindowsReset()
+            DiagnosticsLog.write("[5 并发] 自适应 每任务 \(oldP)→\(adaptivePerTask) 全局 \(oldG)→\(adaptiveGlobal)（原因：HTTP \(status) 限流，退避 \(Int(wait))s）")
+        } else if status == 403 || status >= 500 {
+            let oldP = adaptivePerTask, oldG = adaptiveGlobal
+            adaptivePerTask = max(2, adaptivePerTask - 1)
+            adaptiveGlobal = max(6, adaptiveGlobal - 2)
+            let wait = min(15.0, max(3.0, retryAfter ?? 5.0))
+            adaptiveCooldownUntil = max(adaptiveCooldownUntil, now.addingTimeInterval(wait))
+            adaptiveLastSpeed = 0
+            adaptiveWindowsReset()
+            DiagnosticsLog.write("[5 并发] 自适应 每任务 \(oldP)→\(adaptivePerTask) 全局 \(oldG)→\(adaptiveGlobal)（原因：HTTP \(status)，退避 \(Int(wait))s）")
         }
     }
 
@@ -517,6 +635,24 @@ extension SegmentRunner: URLSessionDownloadDelegate {
               let index = Int(parts[1]) else { return }
         let hash = String(parts[0])
 
+        // 先检查 HTTP 状态：429/503/403/5xx 等返回的错误页不能当分片写盘
+        let httpStatus = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        if httpStatus != 0, !(200...299).contains(httpStatus) {
+            let retryAfterText = (downloadTask.response as? HTTPURLResponse)?
+                .value(forHTTPHeaderField: "Retry-After")
+            let retryAfter = retryAfterText.flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            Task { @MainActor in
+                guard let jobId = self.hashToID[hash] else { return }
+                self.handleFailure(jobId: jobId,
+                                   index: index,
+                                   message: "HTTP \(httpStatus)（分片下载被拒绝）",
+                                   taskId: downloadTask.taskIdentifier,
+                                   status: httpStatus,
+                                   retryAfter: retryAfter)
+            }
+            return
+        }
+
         // 系统给的临时文件只在本次回调内有效，必须先同步搬走，之后才能异步处理
         let staging: URL
         do {
@@ -577,6 +713,7 @@ extension SegmentRunner: URLSessionDownloadDelegate {
                     self.retries.removeValue(forKey: "\(jobId)#\(index)")
                     self.recordSegmentHash(jobId: jobId, index: index, hash: digest)
                     self.markCompleted(jobId: jobId, index: index, bytes: bytes)
+                    self.adaptiveNoteSuccess(bytes: bytes)
                     self.pump()
                 }
             } catch {
@@ -618,13 +755,15 @@ extension SegmentRunner: URLSessionDownloadDelegate {
 }
 
 private extension SegmentRunner {
-    func handleFailure(jobId: String, index: Int, message: String, taskId: Int) {
+    func handleFailure(jobId: String, index: Int, message: String, taskId: Int,
+                       status: Int = 0, retryAfter: TimeInterval? = nil) {
         activeTasks.removeValue(forKey: taskId)
         let key = "\(jobId)#\(index)"
         let attempt = (retries[key] ?? 0) + 1
         retries[key] = attempt
 
         DiagnosticsLog.write("[! 分片失败] #\(index) 第\(attempt)次 \(message)")
+        adaptiveApplyPressure(status: status, retryAfter: retryAfter)
 
         if attempt > Self.maxRetry {
             jobs[jobId]?.failure = "分片 \(index + 1) 下载失败：\(message)"
@@ -633,7 +772,14 @@ private extension SegmentRunner {
             return
         }
 
-        let delay = min(8.0, pow(2.0, Double(attempt - 1)))
+        let base = min(8.0, pow(2.0, Double(attempt - 1)))
+        let retryWait = min(30.0, max(0, retryAfter ?? 0))
+        let jitter = Double.random(in: 0.85...1.15)
+        var delay = max(base, retryWait) * jitter
+        if Self.adaptiveEnabled {
+            delay = max(delay, min(30.0, max(0, adaptiveCooldownUntil.timeIntervalSinceNow)))
+        }
+        delay = min(30.0, max(0.5, delay))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, let job = self.jobs[jobId], !job.paused, job.failure == nil else { return }
             self.pump()

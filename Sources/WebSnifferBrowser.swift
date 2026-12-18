@@ -419,8 +419,15 @@ final class BrowserModel: NSObject, ObservableObject {
     var overlayPicking = false
     /// 点选屏蔽回传（JSON：{chain:[...]}）
     var onOverlayPick: ((String) -> Void)?
+    /// 捕获页面/弹窗中的磁力链接（交给视图层确认后加入 BT 下载）
+    var onMagnetLink: ((String) -> Void)?
 
     func load(_ url: URL, fallbackHTTP: Bool = false) {
+        if url.scheme?.lowercased() == "magnet" {
+            let raw = url.absoluteString
+            DispatchQueue.main.async { [weak self] in self?.onMagnetLink?(raw) }
+            return
+        }
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
         if tabs.activeTab == nil {
             _ = tabs.newTab(url: url)
@@ -994,6 +1001,12 @@ extension BrowserModel: WKUIDelegate {
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
             let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "magnet" {
+                let raw = url.absoluteString
+                DiagnosticsLog.write("[浏览] 拦截弹窗磁力链接 " + String(raw.prefix(80)))
+                DispatchQueue.main.async { self.onMagnetLink?(raw) }
+                return nil
+            }
             // about:blank / javascript: 这类弹窗没有实际地址，加载会把当前页变空白，直接忽略
             if scheme != "about" && scheme != "javascript" && scheme != "data" {
                 webView.load(navigationAction.request)
@@ -1005,6 +1018,20 @@ extension BrowserModel: WKUIDelegate {
 }
 
 extension BrowserModel: WKNavigationDelegate {
+    /// 拦截页面里的磁力链接（<a href="magnet:..."> / location.href='magnet:...'）
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let url = navigationAction.request.url, url.scheme?.lowercased() == "magnet" {
+            let raw = url.absoluteString
+            DiagnosticsLog.write("[浏览] 拦截页面磁力链接 " + String(raw.prefix(80)))
+            decisionHandler(.cancel)
+            DispatchQueue.main.async { self.onMagnetLink?(raw) }
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         applyAdBlockState(for: webView.url?.host)
     }
@@ -1152,6 +1179,11 @@ struct WebSnifferBrowser: View {
     @State private var pendingClearSource: Candidate.Source?
     @State private var extractHint: String?
     @State private var toast: String?
+    @State private var magnetCandidate: String?
+    @State private var showMagnetConfirm = false
+    @State private var lastMagnet: String?
+    @State private var lastMagnetAt = Date.distantPast
+    @AppStorage("bt.enabled") private var btEnabled = true
     @State private var showFollowConfirm = false
     @State private var followScout: FollowScout.Scout?
     @State private var pickMode = false
@@ -1679,6 +1711,9 @@ struct WebSnifferBrowser: View {
                 model.onOverlayPick = { text in
                     handleOverlayPick(text)
                 }
+                model.onMagnetLink = { raw in
+                    handleMagnet(raw)
+                }
                 await openInitialURL()
                 if let host = model.webView.url?.host {
                     model.applyOverlayRules(for: model.webView, host: host)
@@ -1771,6 +1806,12 @@ struct WebSnifferBrowser: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(extractHint ?? "")
+            }
+            .alert("添加到磁力下载？", isPresented: $showMagnetConfirm) {
+                Button("添加到 BT 下载") { confirmAddMagnet() }
+                Button("取消", role: .cancel) { magnetCandidate = nil }
+            } message: {
+                Text(magnetConfirmMessage)
             }
             .overlay(alignment: .bottom) {
                 if let toast {
@@ -1923,6 +1964,11 @@ struct WebSnifferBrowser: View {
     }
 
     private func pasteFromClipboard() {
+        if let raw = UIPasteboard.general.string,
+           raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("magnet:") {
+            handleMagnet(raw)
+            return
+        }
         let summary = model.addFromClipboard()
         if summary.hasVisibleChange {
             sheetRoute = .candidates
@@ -1950,8 +1996,67 @@ struct WebSnifferBrowser: View {
         bookmarks.toggle(url: link, title: title)
     }
 
+    private var magnetConfirmMessage: String {
+        guard let raw = magnetCandidate else { return "" }
+        var lines: [String] = []
+        if let name = BrowserMagnetHandler.displayName(from: raw), !name.isEmpty {
+            lines.append("名称：" + name)
+        } else {
+            lines.append("名称：未提供")
+        }
+        if let hash = BrowserMagnetHandler.shortHash(from: raw) {
+            lines.append("哈希：" + hash + "…")
+        }
+        lines.append("确认后将加入 BT 下载（获取元数据并下载所选文件）。")
+        return lines.joined(separator: "\n")
+    }
+
+    /// 地址栏 / 页面链接 / 弹窗捕获到的磁力链接统一入口（确认后添加）
+    private func handleMagnet(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let magnet = BrowserMagnetHandler.normalized(trimmed) else {
+            showToast("无效的磁力链接（需包含 xt=urn:btih:）")
+            DiagnosticsLog.write("[浏览] 忽略无效磁力链接 " + String(trimmed.prefix(80)))
+            return
+        }
+        guard btEnabled else {
+            showToast("磁力下载已在设置中关闭，请到 设置 → 磁力下载（BT）开启")
+            DiagnosticsLog.write("[浏览] 捕获磁力但 bt.enabled 已关闭")
+            return
+        }
+        let now = Date()
+        if lastMagnet == magnet, now.timeIntervalSince(lastMagnetAt) < 2.0 { return }
+        lastMagnet = magnet
+        lastMagnetAt = now
+        magnetCandidate = magnet
+        showMagnetConfirm = true
+        DiagnosticsLog.write("[浏览] 捕获磁力链接 " + String(magnet.prefix(90)))
+    }
+
+    private func confirmAddMagnet() {
+        guard let raw = magnetCandidate,
+              let magnet = BrowserMagnetHandler.normalized(raw) else {
+            magnetCandidate = nil
+            return
+        }
+        BtEngine.shared.ensureStarted()
+        if let id = BtEngine.shared.add(magnet: magnet) {
+            showToast("已添加磁力任务，可在首页菜单 →「磁力下载…」查看")
+            DiagnosticsLog.write("[浏览] 磁力已加入 BT 下载 taskId=" + String(id.prefix(8))
+                                 + " magnet=" + String(magnet.prefix(80)))
+        } else {
+            showToast("添加失败：磁力链接无效或磁力下载已关闭")
+        }
+        magnetCandidate = nil
+    }
+
     private func submit() {
         let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased().hasPrefix("magnet:") {
+            address = text
+            handleMagnet(text)
+            return
+        }
         guard let resolved = AddressNormalizer.resolve(text) else {
             extractHint = "请输入网址，例如 example.com 或 https://…"
             return
