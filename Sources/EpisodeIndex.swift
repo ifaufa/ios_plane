@@ -79,7 +79,14 @@ enum EpisodeIndex {
     }
 
     private static func trimSeparators(_ text: String) -> String {
-        let set = CharacterSet(charactersIn: " -_·，,.、:：[]()（）【】－—")
-        return text.trimmingCharacters(in: set)
+        // 只清理空白与普通分隔符，不把括号等标题内容当分隔符（避免「XXXXX（xx）」被剪掉右括号）
+        let seps = CharacterSet(charactersIn: " \t\r\n-_·，,.、:：－—")
+        var s = text.trimmingCharacters(in: seps)
+        // 反复清理因删除集号而留下的空括号对（如「剧名（）」「剧名[]」）
+        while let r = s.range(of: "[（(\\[【]\\s*[）)\\]】]", options: .regularExpression) {
+            s.removeSubrange(r)
+            s = s.trimmingCharacters(in: seps)
+        }
+        return s
     }
 }
