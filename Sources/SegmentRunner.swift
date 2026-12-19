@@ -106,6 +106,7 @@ final class SegmentRunner: NSObject, ObservableObject {
     @Published private(set) var adaptiveSnapshot = AdaptiveSnapshot()
     private var lastSnapshotPublishAt = Date.distantPast
     private var adaptiveWakeAt: Date?
+    private var lastNoActiveLogAt = Date.distantPast
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: "com.local.planem3u8.segments")
@@ -179,47 +180,58 @@ final class SegmentRunner: NSObject, ObservableObject {
     /// 启动分片下载（第一次调用会拉取并解析播放列表）
     func start(id: String, title: String, url: URL) {
         guard jobs[id] == nil else { return }
+        // 关键：同步创建目录 + 占位 job（pendingParse），再异步解析播放列表。
+        // 这样 DownloadManager 立刻 pause/stopAll 时一定能找到并 pause 该任务，
+        // 不会出现“UI 已暂停，但 SegmentRunner 的 job 稍后才创建并继续下载”的孤儿任务。
+        let dirName = Self.directoryName(for: id) + "-" + Self.stamp()
+        Self.cleanupOldDirectories(for: id)
+        let dir = Self.workRoot.appendingPathComponent(dirName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            DiagnosticsLog.write("[1 播放列表] 创建目录失败：\(error.localizedDescription)")
+            onFailure?(id, error.localizedDescription)
+            return
+        }
+        let placeholder = SegmentJobState(
+            id: id,
+            title: title,
+            sourceURL: url.absoluteString,
+            container: "ts",
+            segmentURLs: [],
+            durations: [],
+            completed: [],
+            mediaSequence: 0,
+            totalDuration: 0,
+            createdAt: Date(),
+            updatedAt: Date(),
+            initURL: nil,
+            keyURI: nil,
+            keyIV: nil,
+            paused: false,
+            failure: nil,
+            discontinuities: nil,
+            keyChanges: nil,
+            excluded: nil,
+            pendingParse: true
+        )
+        jobs[id] = placeholder
+        dirs[id] = dir
+        hashToID[Self.directoryName(for: id)] = id
+        persist(id)
+        DiagnosticsLog.write("[1 播放列表] 开始解析 \(url.absoluteString)")
+
         Task { @MainActor in
             do {
-                // 先建目录 + 落盘占位状态：
-                // 播放列表解析是网络请求，期间被杀会导致任务彻底消失，这里先把"任务存在"记下来
-                let dirName = Self.directoryName(for: id) + "-" + Self.stamp()
-                Self.cleanupOldDirectories(for: id)
-                let dir = Self.workRoot.appendingPathComponent(dirName, isDirectory: true)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-                let placeholder = SegmentJobState(
-                    id: id,
-                    title: title,
-                    sourceURL: url.absoluteString,
-                    container: "ts",
-                    segmentURLs: [],
-                    durations: [],
-                    completed: [],
-                    mediaSequence: 0,
-                    totalDuration: 0,
-                    createdAt: Date(),
-                    updatedAt: Date(),
-                    initURL: nil,
-                    keyURI: nil,
-                    keyIV: nil,
-                    paused: false,
-                    failure: nil,
-                    discontinuities: nil,
-                    keyChanges: nil,
-                    excluded: nil,
-                    pendingParse: true
-                )
-                jobs[id] = placeholder
-                dirs[id] = dir
-                hashToID[Self.directoryName(for: id)] = id
-                persist(id)
-
-                DiagnosticsLog.write("[1 播放列表] 开始解析 \(url.absoluteString)")
                 let playlist = try await PlaylistParser.load(url)
                 DiagnosticsLog.write("[2 结构] 段数=\(playlist.segments.count) 时长=\(String(format: "%.1f", playlist.totalDuration))s 容器=\(playlist.initSegment != nil ? "mp4" : "ts") 有MAP=\(playlist.initSegment != nil) 加密=\(playlist.key != nil) keyURI=\(playlist.key?.uri.absoluteString ?? "-") IV=\(playlist.key?.iv.map { DiagnosticsLog.hexPrefix($0, count: 16) } ?? "-")")
                 guard !playlist.isDRM else { throw PlaylistError.drmProtected }
-
+                // 解析期间任务可能已被移除，或已用新任务覆盖；只处理自己的占位
+                guard let current = self.jobs[id], current.pendingParse == true else {
+                    DiagnosticsLog.write("[1 播放列表] 占位已失效，丢弃解析结果")
+                    return
+                }
+                let wasPaused = current.paused
                 var state = SegmentJobState(
                     id: id,
                     title: title,
@@ -230,12 +242,12 @@ final class SegmentRunner: NSObject, ObservableObject {
                     completed: [],
                     mediaSequence: playlist.mediaSequence,
                     totalDuration: playlist.totalDuration,
-                    createdAt: Date(),
+                    createdAt: current.createdAt,
                     updatedAt: Date(),
                     initURL: playlist.initSegment?.absoluteString,
                     keyURI: playlist.key?.uri.absoluteString,
                     keyIV: playlist.key?.iv?.base64EncodedString(),
-                    paused: false,
+                    paused: wasPaused,
                     failure: nil,
                     discontinuities: playlist.discontinuities,
                     keyChanges: playlist.keyChanges,
@@ -243,29 +255,36 @@ final class SegmentRunner: NSObject, ObservableObject {
                     pendingParse: false
                 )
                 state.updatedAt = Date()
-                jobs[id] = state
-                dirs[id] = dir
-                // 关键：taskDescription 用的是 directoryName(id)（无时间戳后缀），
-                // 映射键必须一致，否则新任务下载的分片会被静默丢弃
+                self.jobs[id] = state
+                self.dirs[id] = dir
                 hashToID[Self.directoryName(for: id)] = id
-                persist(id)
+                self.persist(id)
+                if wasPaused {
+                    DiagnosticsLog.write("[1 播放列表] 解析完成但任务处于暂停，保持暂停 \(title)")
+                    return
+                }
 
                 // 有 init 段（fMP4）时先下它
                 if let initURL = playlist.initSegment {
                     try await downloadInitSegment(url: initURL, dir: dir)
+                    guard let latest = self.jobs[id], !latest.paused else { return }
                 }
+                guard let latest = self.jobs[id], !latest.paused else { return }
+                _ = latest
                 pump()
             } catch {
+                // 占位已失效（被移除/替换）时不清理别人的任务
+                guard let cur = self.jobs[id], cur.pendingParse == true else { return }
                 DiagnosticsLog.write("[1 播放列表] 失败：\(error.localizedDescription)")
                 // 清掉本次占位，允许用户重试（否则 jobs[id] 非空会直接 return）
-                jobs.removeValue(forKey: id)
-                if let dir = dirs.removeValue(forKey: id) {
+                self.jobs.removeValue(forKey: id)
+                if let dir = self.dirs.removeValue(forKey: id) {
                     try? FileManager.default.removeItem(at: dir)
                 }
                 hashToID.removeValue(forKey: Self.directoryName(for: id))
                 adaptiveController.removeJob(id)
                 refreshAdaptiveSnapshot(force: true)
-                onFailure?(id, error.localizedDescription)
+                self.onFailure?(id, error.localizedDescription)
             }
         }
     }
@@ -276,6 +295,14 @@ final class SegmentRunner: NSObject, ObservableObject {
         jobs[id] = job
         persist(id)
         cancelActive(for: id)
+        adaptiveController.resetJobSpeedTracking(id)
+        refreshAdaptiveSnapshot(force: true)
+    }
+
+    /// 全部停止/全部开始时清理自适应速度窗口（DownloadManager 调用）
+    func resetAdaptiveSpeedTracking() {
+        adaptiveController.resetAllSpeedTracking()
+        refreshAdaptiveSnapshot(force: true)
     }
 
     func resume(_ id: String) {
@@ -284,7 +311,13 @@ final class SegmentRunner: NSObject, ObservableObject {
         job.failure = nil
         jobs[id] = job
         persist(id)
+        adaptiveController.resetJobSpeedTracking(id)
+        refreshAdaptiveSnapshot(force: true)
 
+        if job.pendingParse == true || job.segmentURLs.isEmpty {
+            // 占位解析仍在进行：只清除暂停意图，等解析完成后再由解析任务调用 pump()
+            return
+        }
         if job.completed.count >= job.segmentURLs.count, !finishing.contains(id) {
             // 分片已下满但收尾失败过：直接重跑收尾，而不是傻等新分片
             finishing.insert(id)
@@ -381,6 +414,7 @@ final class SegmentRunner: NSObject, ObservableObject {
         if adaptive {
             let globalCool = adaptiveController.globalCooldownRemaining(now: now)
             if globalCool > 0 {
+                if activeTasks.isEmpty { logNoActiveIfNeeded(now: now) }
                 scheduleAdaptiveWake(until: now.addingTimeInterval(globalCool))
                 return
             }
@@ -409,6 +443,7 @@ final class SegmentRunner: NSObject, ObservableObject {
         for (id, job) in jobs where !job.paused && job.failure == nil {
             guard !finishing.contains(id) else { continue }
             adaptiveController.ensureJob(id, now: now)
+            adaptiveController.setJobTitle(id, job.title)
             let jobCool = adaptiveController.jobCooldownRemaining(jobId: id, now: now)
             if jobCool > 0 {
                 scheduleAdaptiveWake(until: now.addingTimeInterval(jobCool))
@@ -441,7 +476,21 @@ final class SegmentRunner: NSObject, ObservableObject {
                 startSegment(jobId: id, index: index, urlString: job.segmentURLs[index], host: host)
             }
         }
+        logNoActiveIfNeeded(now: now)
         refreshAdaptiveSnapshot(force: false)
+    }
+
+    private func logNoActiveIfNeeded(now: Date) {
+        guard Self.adaptiveEnabled, activeTasks.isEmpty else { return }
+        guard now.timeIntervalSince(lastNoActiveLogAt) >= 15 else { return }
+        let eligible = jobs.filter { !$0.value.paused && $0.value.failure == nil && !$0.value.pendingParse && !finishing.contains($0.key) }
+            .filter { $0.value.completed.count < $0.value.segmentURLs.count }
+        guard !eligible.isEmpty else { return }
+        lastNoActiveLogAt = now
+        let snap = adaptiveController.snapshot(activeRequests: 0, jobTitles: jobs.mapValues { $0.title }, now: now)
+        let jobText = snap.jobs.map { "\($0.label):\($0.current)/\($0.safe.map { String($0) } ?? "-")" }.joined(separator: ",")
+        let hostText = snap.hosts.map { "\($0.label):\($0.current)/\($0.safe.map { String($0) } ?? "-")" }.joined(separator: ",")
+        DiagnosticsLog.write("[5 并发] 无活跃请求：global=\(snap.global?.current ?? 0) 任务=\(jobText) 站点=\(hostText) 待处理任务=\(eligible.count)（检查冷却/上限/恢复闸门）")
     }
 
     private func scheduleAdaptiveWake(until date: Date) {
@@ -729,6 +778,7 @@ extension SegmentRunner: URLSessionDownloadDelegate {
                     self.recordSegmentHash(jobId: jobId, index: index, hash: digest)
                     self.markCompleted(jobId: jobId, index: index, bytes: bytes)
                     self.adaptiveController.setEnabled(Self.adaptiveEnabled)
+                    self.adaptiveController.setJobTitle(jobId, self.jobs[jobId]?.title)
                     self.adaptiveController.recordSuccess(jobId: jobId, host: host, bytes: bytes)
                     self.refreshAdaptiveSnapshot(force: true)
                     self.pump()
@@ -788,6 +838,7 @@ private extension SegmentRunner {
 
         DiagnosticsLog.write("[! 分片失败] #\(index) 第\(attempt)次 \(message)")
         adaptiveController.setEnabled(Self.adaptiveEnabled)
+        adaptiveController.setJobTitle(jobId, jobs[jobId]?.title)
         adaptiveController.recordFailure(jobId: jobId, host: host, status: status,
                                          retryAfter: retryAfter, now: Date())
         refreshAdaptiveSnapshot(force: true)

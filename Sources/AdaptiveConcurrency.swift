@@ -52,8 +52,12 @@ struct AdaptiveLimitState {
     var windowPressure: Int = 0
     var windowFailures: Int = 0
     var lastWindowSpeed: Double = 0
-    var bestSpeed: Double = 0
-    var lowSpeedStreak: Int = 0
+    /// 滚动吞吐基线（只参考近期窗口，不保留历史最高值）
+    var speedBaseline: Double = 0
+    /// 连续低于滚动基线 25% 的窗口数
+    var dropStreak: Int = 0
+    /// 降级后的保持期：期间不增加并发
+    var holdUntil: Date = .distantPast
 
     // 冷却结束后的恢复探针闸门
     var recoveryGateEnd: Date = .distantPast
@@ -79,8 +83,9 @@ struct AdaptiveLimitState {
     mutating func resetAfterPressure(now: Date) {
         resetWindow(now: now)
         lastWindowSpeed = 0
-        bestSpeed = 0
-        lowSpeedStreak = 0
+        speedBaseline = 0
+        dropStreak = 0
+        holdUntil = max(holdUntil, cooldownUntil.addingTimeInterval(5.0))
     }
 }
 
@@ -94,12 +99,12 @@ final class AdaptiveConcurrencyController {
     static let jobInit = 4
     static let jobStep = 1
 
-    static let hostFloor = 1
+    static let hostFloor = 4
     static let hostCap = 32
     static let hostInit = 8
     static let hostStep = 2
 
-    static let globalFloor = 2
+    static let globalFloor = 4
     static let globalCap = 32
     static let globalInit = 8
     static let globalStep = 2
@@ -117,6 +122,7 @@ final class AdaptiveConcurrencyController {
     private var jobStates: [String: AdaptiveLimitState] = [:]
     private var hostStates: [String: AdaptiveLimitState] = [:]
     private var globalPressureHosts: [String: Date] = [:]
+    private var jobTitles: [String: String] = [:]
 
     init() {
         globalState = AdaptiveLimitState(
@@ -143,6 +149,7 @@ final class AdaptiveConcurrencyController {
             jobStates.removeAll()
             hostStates.removeAll()
             globalPressureHosts.removeAll()
+            jobTitles.removeAll()
             DiagnosticsLog.write("[5 并发] 自适应开启（独立数值体系）：每任务初始=\(Self.jobInit) 按host初始=\(Self.hostInit) 全局初始=\(Self.globalInit)")
         } else {
             DiagnosticsLog.write("[5 并发] 自适应关闭：恢复固定并发设置")
@@ -168,6 +175,17 @@ final class AdaptiveConcurrencyController {
 
     func removeJob(_ jobId: String) {
         jobStates.removeValue(forKey: jobId)
+        jobTitles.removeValue(forKey: jobId)
+    }
+
+    func setJobTitle(_ jobId: String, _ title: String?) {
+        guard let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        jobTitles[jobId] = title
+    }
+
+    private func jobLabel(_ jobId: String) -> String {
+        if let title = jobTitles[jobId], !title.isEmpty { return "job=\(title)" }
+        return "job=…\(String(jobId.suffix(8)))"
     }
 
     // MARK: - 查询（给调度器用）
@@ -246,6 +264,39 @@ final class AdaptiveConcurrencyController {
         return max(0, (jobStates[jobId]?.cooldownUntil ?? .distantPast).timeIntervalSince(now))
     }
 
+    /// 暂停/继续时清理该任务的速度统计，避免暂停前后窗口拼接成假“吞吐下降”
+    func resetJobSpeedTracking(_ jobId: String, now: Date = Date()) {
+        guard enabled else { return }
+        ensureJob(jobId, now: now)
+        guard var js = jobStates[jobId] else { return }
+        resetSpeedTracking(&js, now: now)
+        jobStates[jobId] = js
+    }
+
+    /// 全部停止/全部开始时清理全部速度统计（保留 current / safe / 冷却）
+    func resetAllSpeedTracking(now: Date = Date()) {
+        guard enabled else { return }
+        resetSpeedTracking(&globalState, now: now)
+        for key in Array(jobStates.keys) {
+            guard var st = jobStates[key] else { continue }
+            resetSpeedTracking(&st, now: now)
+            jobStates[key] = st
+        }
+        for key in Array(hostStates.keys) {
+            guard var st = hostStates[key] else { continue }
+            resetSpeedTracking(&st, now: now)
+            hostStates[key] = st
+        }
+        DiagnosticsLog.write("[5 并发] 已清理速度窗口（暂停/继续/全部启停）")
+    }
+
+    private func resetSpeedTracking(_ state: inout AdaptiveLimitState, now: Date) {
+        state.resetWindow(now: now)
+        state.lastWindowSpeed = 0
+        state.speedBaseline = 0
+        state.dropStreak = 0
+    }
+
     // MARK: - 成功记录与窗口调整
 
     func recordSuccess(jobId: String, host: String, bytes: Int64, now: Date = Date()) {
@@ -256,29 +307,30 @@ final class AdaptiveConcurrencyController {
 
         var g = globalState
         accumulateSuccess(&g, bytes: bytes, now: now)
-        adjustLayer(&g, layer: "global", step: Self.globalStep, now: now)
+        adjustLayer(&g, layer: "global", step: Self.globalStep, allowSpeedDrop: false, now: now)
         globalState = g
 
         if var js = jobStates[jobId] {
             accumulateSuccess(&js, bytes: bytes, now: now)
-            adjustLayer(&js, layer: "job=\(String(jobId.prefix(8)))", step: Self.jobStep, now: now)
+            adjustLayer(&js, layer: jobLabel(jobId), step: Self.jobStep, allowSpeedDrop: true, now: now)
             jobStates[jobId] = js
         }
         if var hs = hostStates[h] {
             accumulateSuccess(&hs, bytes: bytes, now: now)
-            adjustLayer(&hs, layer: "host=\(h)", step: Self.hostStep, now: now)
+            adjustLayer(&hs, layer: "host=\(h)", step: Self.hostStep, allowSpeedDrop: false, now: now)
             hostStates[h] = hs
         }
     }
 
     private func accumulateSuccess(_ state: inout AdaptiveLimitState, bytes: Int64, now: Date) {
-        // 冷却期间/冷却窗口未结束时不计入（修复此前把冷却期算入吞吐的问题）
+        // 冷却期间/冷却窗口未结束时不计入
         guard now >= state.cooldownUntil else { return }
         state.windowBytes += max(0, bytes)
         state.windowSuccess += 1
     }
 
-    private func adjustLayer(_ state: inout AdaptiveLimitState, layer: String, step: Int, now: Date) {
+    private func adjustLayer(_ state: inout AdaptiveLimitState, layer: String, step: Int,
+                             allowSpeedDrop: Bool, now: Date) {
         let elapsed = now.timeIntervalSince(state.windowStart)
         guard elapsed >= Self.windowDuration else { return }
         guard now >= state.cooldownUntil else { return }
@@ -294,55 +346,79 @@ final class AdaptiveConcurrencyController {
 
         let speed = Double(state.windowBytes) / max(0.2, elapsed)
 
-        // 吞吐连续两窗口明显下降 → 轻度回退 1（不改 safe）
-        if state.bestSpeed > 0 && speed < state.bestSpeed * 0.75 {
-            state.lowSpeedStreak += 1
+        // 滚动基线：只用近期窗口比较，绝不使用历史最高速度永久记忆
+        if state.speedBaseline > 0 && speed < state.speedBaseline * 0.75 {
+            state.dropStreak += 1
         } else {
-            state.lowSpeedStreak = 0
-            state.bestSpeed = max(state.bestSpeed, speed)
+            state.dropStreak = 0
+            if state.speedBaseline > 0 {
+                state.speedBaseline = state.speedBaseline * 0.70 + speed * 0.30
+            } else {
+                state.speedBaseline = speed
+            }
         }
-        if state.lowSpeedStreak >= 2 && state.current > state.floor {
+
+        // 速度下降只允许作用在每任务层，且连续两个干净窗口低于滚动基线 25% 才 -1；
+        // host/global 的降级只由真实压力（429/503/5xx/失败率）触发，不按速度降。
+        if allowSpeedDrop, state.dropStreak >= 2, state.current > state.floor {
             let before = state.current
             state.current = max(state.floor, state.current - 1)
-            DiagnosticsLog.write("[5 并发][\(layer)] 吞吐连续下降 \(before)→\(state.current)（floor=\(state.floor) cap=\(state.cap)）")
-            state.lastWindowSpeed = speed
+            state.dropStreak = 0
+            state.speedBaseline = 0
+            state.lastWindowSpeed = 0
+            state.holdUntil = now.addingTimeInterval(30)
+            DiagnosticsLog.write("[5 并发][\(layer)] 连续吞吐下降 \(before)→\(state.current)（滚动基线，hold 30s，floor=\(state.floor)）")
+            state.resetWindow(now: now)
+            return
+        }
+
+        // 降级后保持期内不增加并发
+        guard now >= state.holdUntil else {
             state.resetWindow(now: now)
             return
         }
 
         let speedOK = state.lastWindowSpeed <= 0 || speed >= state.lastWindowSpeed * 0.95
         guard speedOK else {
-            // 吞吐未提升：保持当前并发，不继续盲目增加
+            // 吞吐未提升：保持当前并发，不盲目增加
             state.lastWindowSpeed = speed
             state.resetWindow(now: now)
             return
         }
 
         let ceiling = state.safe ?? state.cap
+        var changed = false
 
         if state.current < ceiling {
-            // 低于安全上限：加性恢复（限制不超过安全值）
             let before = state.current
             state.current = min(state.cap, ceiling, state.current + step)
             if state.current != before {
+                changed = true
                 DiagnosticsLog.write("[5 并发][\(layer)] 稳定恢复 \(before)→\(state.current) 安全上限=\(state.safe.map { String($0) } ?? "未学") 窗口=\(Self.speedText(speed))")
             }
         } else if let safe = state.safe, state.current > safe {
-            // 探测成功：提升安全上限
             state.safe = state.current
             state.probeFailCount = 0
             state.probeBackoff = Self.probeBackoffInitial
             state.nextProbeAt = now.addingTimeInterval(Self.probeBackoffInitial)
+            changed = true
             DiagnosticsLog.write("[5 并发][\(layer)] 探测成功 安全上限提升至 \(state.current)")
         } else if state.current < state.cap && now >= state.nextProbeAt {
-            // 已到安全上限/未学上限已到顶前：低频试探 +1
             let before = state.current
             state.current = min(state.cap, state.current + 1)
             state.nextProbeAt = now.addingTimeInterval(max(5, state.probeBackoff))
+            changed = true
             DiagnosticsLog.write("[5 并发][\(layer)] 试探 \(before)→\(state.current)（下一试探 +\(Int(state.probeBackoff))s）")
         }
 
-        state.lastWindowSpeed = speed
+        if changed {
+            // 并发变化后清零速度基线，下一窗口重新建立该并发水平下的基线
+            state.speedBaseline = 0
+            state.lastWindowSpeed = 0
+            state.dropStreak = 0
+        } else {
+            state.lastWindowSpeed = speed
+        }
         state.resetWindow(now: now)
     }
 
@@ -365,7 +441,7 @@ final class AdaptiveConcurrencyController {
                 hostStates[h] = hs
             }
             if var js = jobStates[jobId] {
-                applyHardLimit(&js, layer: "job=\(String(jobId.prefix(8)))", status: status, wait: wait, now: now)
+                applyHardLimit(&js, layer: jobLabel(jobId), status: status, wait: wait, now: now)
                 jobStates[jobId] = js
             }
 
@@ -386,7 +462,7 @@ final class AdaptiveConcurrencyController {
 
         if (500...599).contains(status) {
             var js = jobStates[jobId]!
-            let jobDropped = processSoftFailure(&js, layer: "job=\(String(jobId.prefix(8)))",
+            let jobDropped = processSoftFailure(&js, layer: jobLabel(jobId),
                                                 status: status, now: now)
             jobStates[jobId] = js
             var hs = hostStates[h]!
@@ -399,7 +475,7 @@ final class AdaptiveConcurrencyController {
         if status == 0 {
             // 网络错误/其它：按窗口失败率处理（不按单次直接降）
             var js = jobStates[jobId]!
-            let jobDropped = processFailureRateDrop(&js, layer: "job=\(String(jobId.prefix(8)))",
+            let jobDropped = processFailureRateDrop(&js, layer: jobLabel(jobId),
                                                     status: status, now: now)
             jobStates[jobId] = js
             var hs = hostStates[h]!
@@ -458,7 +534,7 @@ final class AdaptiveConcurrencyController {
         state.resetAfterPressure(now: now)
 
         let tag = wasProbe ? "探测失败 " : ""
-        DiagnosticsLog.write("[5 并发][\(layer)] \(tag)限流 HTTP \(status) \(before)→\(state.current) 安全上限=\(state.safe.map(String.init) ?? "-") 冷却=\(Int(wait))s")
+        DiagnosticsLog.write("[5 并发][\(layer)] \(tag)限流 HTTP \(status) \(before)→\(state.current) 安全上限=\(state.safe.map { String($0) } ?? "-") 冷却=\(Int(wait))s")
     }
 
     private func processSoftFailure(_ state: inout AdaptiveLimitState, layer: String,
@@ -508,7 +584,7 @@ final class AdaptiveConcurrencyController {
                           state: globalState, now: now)
         let jobs = jobStates.map { (jobId, st) -> AdaptiveLayerInfo in
             layerInfo(id: "job:\(jobId)", kind: .job,
-                      label: jobTitles[jobId] ?? String(jobId.prefix(8)),
+                      label: jobTitles[jobId] ?? self.jobTitles[jobId] ?? "…\(String(jobId.suffix(8)))",
                       state: st, now: now)
         }.sorted { $0.label < $1.label }
         let hosts = hostStates.map { (host, st) -> AdaptiveLayerInfo in
