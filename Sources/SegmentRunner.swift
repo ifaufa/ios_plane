@@ -52,7 +52,7 @@ final class SegmentRunner: NSObject, ObservableObject {
     }
 
     /// 解析 Retry-After（秒数或 HTTP-date）
-    static func parseRetryAfter(_ raw: String?) -> TimeInterval? {
+    nonisolated static func parseRetryAfter(_ raw: String?) -> TimeInterval? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         if let seconds = Double(raw) {
             return max(0, seconds)
