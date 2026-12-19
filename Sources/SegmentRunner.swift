@@ -483,7 +483,7 @@ final class SegmentRunner: NSObject, ObservableObject {
     private func logNoActiveIfNeeded(now: Date) {
         guard Self.adaptiveEnabled, activeTasks.isEmpty else { return }
         guard now.timeIntervalSince(lastNoActiveLogAt) >= 15 else { return }
-        let eligible = jobs.filter { !$0.value.paused && $0.value.failure == nil && !$0.value.pendingParse && !finishing.contains($0.key) }
+        let eligible = jobs.filter { !$0.value.paused && $0.value.failure == nil && $0.value.pendingParse != true && !finishing.contains($0.key) }
             .filter { $0.value.completed.count < $0.value.segmentURLs.count }
         guard !eligible.isEmpty else { return }
         lastNoActiveLogAt = now
