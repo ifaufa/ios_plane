@@ -24,9 +24,21 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)streamLayout:(NSString *)taskId;
 /// 某文件内 [offset, offset+length) 的分片是否全部就绪（同步查询）
 + (BOOL)rangeReady:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
-/// 把某文件内 [offset, offset+length) 标记为最高优先级（播放窗口）
+/// 把某文件内 [offset, offset+length) 标记为最高优先级（播放窗口，兼容旧调用）
 + (void)prioritizeRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
-/// 清除某任务的全部分片优先级
+/// 多 owner 优先级：同一任务可同时保留元数据准备/多条播放流/探测等窗口，合并计算 piece deadline。
+/// deadlineMs：0=最紧急，2000=前向缓冲，5000=低优先。
++ (void)setPriorityRange:(NSString *)taskId
+                   owner:(NSString *)owner
+               fileIndex:(int)fileIndex
+                  offset:(int64_t)offset
+                  length:(int64_t)length
+              deadlineMs:(int)deadlineMs;
+/// 移除某个 owner 的优先级窗口（只重算并清理不再被任何 owner 覆盖的 piece）
++ (void)removePriorityRange:(NSString *)taskId owner:(NSString *)owner;
+/// 清除某任务的全部 owner 优先级与 piece deadline
++ (void)clearPriorityRanges:(NSString *)taskId;
+/// 清除某任务的全部分片优先级（兼容旧调用）
 + (void)resetPriorities:(NSString *)taskId;
 
 /// 只下所选文件（其余文件不下载、不写盘）

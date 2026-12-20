@@ -151,6 +151,19 @@ final class BtPlaybackCoordinator: ObservableObject {
 
     // MARK: - 准备流程
 
+    private struct MoovLocation {
+        let offset: Int64
+        let size: Int64
+        let source: String
+    }
+
+    private enum MoovSearchOutcome {
+        case found(MoovLocation)
+        case fallbackPrefetched
+        case failed(String)
+        case cancelled
+    }
+
     private func update(taskId: String, fileIndex: Int, title: String,
                         phase: Phase, progress: Double, detail: String,
                         silent: Bool) {
@@ -166,17 +179,25 @@ final class BtPlaybackCoordinator: ObservableObject {
     private func waitRange(taskId: String, fileIndex: Int, title: String, fileSize: Int64,
                            offset: Int64, length: Int64, phase: Phase,
                            base: Double, span: Double, timeout: TimeInterval,
-                           silent: Bool) async -> Bool {
+                           silent: Bool, owner: String) async -> Bool {
         let start = max(0, offset)
         let len = max(0, min(length, fileSize - start))
         if len == 0 { return true }
         let deadline = Date().addingTimeInterval(timeout)
         var lastFrac = -1.0
+        var lastRegister = Date.distantPast
         while !Task.isCancelled {
             let ready = BtBridge.readyBytes(inRange: taskId, fileIndex: Int32(fileIndex),
                                             offset: start, length: len)
             let frac = min(1.0, max(0.0, Double(ready) / Double(len)))
             if frac >= 1.0 { return true }
+            let now = Date()
+            // 注册/刷新该 owner 的优先级窗口；等待期间每秒补一次，防止 handle 尚未就绪或 owner 被淘汰
+            if now.timeIntervalSince(lastRegister) >= 1.0 {
+                BtBridge.setPriorityRange(taskId, owner: owner, fileIndex: Int32(fileIndex),
+                                          offset: start, length: len, deadlineMs: 0)
+                lastRegister = now
+            }
             if frac - lastFrac >= 0.01 || lastFrac < 0 {
                 lastFrac = frac
                 update(taskId: taskId, fileIndex: fileIndex, title: title,
@@ -185,12 +206,76 @@ final class BtPlaybackCoordinator: ObservableObject {
                        detail: "已缓冲 \(Self.mbText(ready)) / \(Self.mbText(len))",
                        silent: silent)
             }
-            BtBridge.prioritizeRange(taskId, fileIndex: Int32(fileIndex),
-                                     offset: start, length: len)
             if Date() > deadline { return false }
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
         return false
+    }
+
+    private func readHeaderAt(taskId: String, fileIndex: Int, title: String,
+                              file: BtLayout.File, fileSize: Int64, offset: Int64,
+                              prepOwner: String, silent: Bool) async -> Data? {
+        let len = min(Int64(16), fileSize - offset)
+        guard len > 0 else { return nil }
+        let ok = await waitRange(taskId: taskId, fileIndex: fileIndex, title: title, fileSize: fileSize,
+                                 offset: offset, length: len, phase: .locatingMoov,
+                                 base: 0.20, span: 0.05, timeout: 120, silent: silent, owner: prepOwner)
+        if !ok || Task.isCancelled { return nil }
+        return readBytes(taskId: taskId, file: file, offset: offset, length: Int(len))
+    }
+
+    private func locateMoov(taskId: String, fileIndex: Int, title: String,
+                            file: BtLayout.File, fileSize: Int64, headData: Data,
+                            prepOwner: String, silent: Bool) async -> MoovSearchOutcome {
+        var offset: Int64 = 0
+        var boxes = 0
+        let headLen = Int64(headData.count)
+        // 1) 从文件头按顶层 box 链精确跳转，可定位头部/中部/尾部 moov，不再依赖最后 2MB 猜测
+        while boxes < 32 && offset + 8 <= fileSize {
+            if Task.isCancelled { return .cancelled }
+            let headerData: Data?
+            if offset + 16 <= headLen {
+                let start = Int(offset)
+                let end = min(headData.count, start + 16)
+                headerData = headData.subdata(in: start..<end)
+            } else {
+                headerData = await readHeaderAt(taskId: taskId, fileIndex: fileIndex, title: title,
+                                                file: file, fileSize: fileSize, offset: offset,
+                                                prepOwner: prepOwner, silent: silent)
+            }
+            guard let headerData,
+                  let box = Mp4Metadata.parseBoxHeader(headerData, absoluteOffset: offset, fileSize: fileSize) else {
+                break
+            }
+            DiagnosticsLog.write("[BT流] 顶层 box offset=\(box.offset) type=\(box.type) size=\(box.size)")
+            if box.type == "moov" {
+                return .found(MoovLocation(offset: box.offset, size: box.size, source: "box链"))
+            }
+            let next = box.offset + box.size
+            guard next > box.offset, next <= fileSize else { break }
+            if next == fileSize { break }
+            offset = next
+            boxes += 1
+        }
+
+        // 2) 尾部 16MB 兜底（box 链失败时）
+        let tailLen = min(fileSize, Int64(16 * 1024 * 1024))
+        let tailStart = fileSize - tailLen
+        DiagnosticsLog.write("[BT流] box链未定位 moov，回退尾部 \(Self.mbText(tailLen)) 探测")
+        let tailOK = await waitRange(taskId: taskId, fileIndex: fileIndex, title: title, fileSize: fileSize,
+                                     offset: tailStart, length: tailLen, phase: .locatingMoov,
+                                     base: 0.40, span: 0.15, timeout: 120, silent: silent, owner: prepOwner)
+        if Task.isCancelled { return .cancelled }
+        if !tailOK { return .failed("尾部 16MB 兜底等待超时（源较慢）") }
+        guard let tailData = readBytes(taskId: taskId, file: file, offset: tailStart, length: Int(tailLen)) else {
+            return .failed("读取尾部数据失败")
+        }
+        if let found = Mp4Metadata.findMoovInTail(tailData, tailStart: tailStart, fileSize: fileSize) {
+            DiagnosticsLog.write("[BT流] moov 定位 来源=尾部兜底 offset=\(found.0) size=\(found.1)")
+            return .found(MoovLocation(offset: found.0, size: found.1, source: "尾部兜底"))
+        }
+        DiagnosticsLog.write("[BT流] 未探测到 moov（box链+尾部16MB兜底均未找到，按需尝试播放）")
+        return .fallbackPrefetched
     }
 
     private func prepare(taskId: String, fileIndex: Int, title: String, silent: Bool) async {
@@ -207,14 +292,16 @@ final class BtPlaybackCoordinator: ObservableObject {
         }
         let key = Self.key(taskId, fileIndex)
         let prepareStart = Date()
+        let prepOwner = "prep:\(key):\(UUID().uuidString.prefix(8))"
+        defer { BtBridge.removePriorityRange(taskId, owner: prepOwner) }
         DiagnosticsLog.write("[BT流] 开始准备 文件=\(file.path) 大小=\(fileSize) 静默=\(silent)")
         var moovNote = ""
 
-        // 1) 首段 2MB
-        let headLen = min(fileSize, Int64(2 * 1024 * 1024))
+        // 1) 首段 256KB（足够读取 ftyp/顶层 box 头；实际按 piece 完成，但目标范围更小）
+        let headLen = min(fileSize, Int64(256 * 1024))
         if !(await waitRange(taskId: taskId, fileIndex: fileIndex, title: title, fileSize: fileSize,
                              offset: 0, length: headLen, phase: .waitingHead,
-                             base: 0, span: 0.45, timeout: 120, silent: silent)) {
+                             base: 0, span: 0.20, timeout: 120, silent: silent, owner: prepOwner)) {
             if Task.isCancelled { return }
             update(taskId: taskId, fileIndex: fileIndex, title: title,
                    phase: .failed, progress: 0, detail: "首段等待超时（源较慢或暂无源）", silent: silent)
@@ -223,52 +310,39 @@ final class BtPlaybackCoordinator: ObservableObject {
         }
         if Task.isCancelled { return }
 
-        // 2) MP4 moov 探测与优先下载
+        // 2) MP4 moov 精确定位与优先下载
         let lower = file.path.lowercased()
         if lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v") {
-            if let head = readBytes(taskId: taskId, file: file, offset: 0, length: Int(headLen)),
-               let box = Self.findMoovInHead(head, fileSize: fileSize) {
-                DiagnosticsLog.write("[BT流] moov 位于头部 offset=\(box.0) size=\(box.1)")
-                if box.0 + box.1 <= headLen {
-                    // moov 已包含在首段里
-                } else if !(await waitRange(taskId: taskId, fileIndex: fileIndex, title: title,
-                                            fileSize: fileSize,
-                                            offset: box.0, length: box.1, phase: .waitingMoov,
-                                            base: 0.45, span: 0.55, timeout: 120, silent: silent)) {
-                    if Task.isCancelled { return }
-                    update(taskId: taskId, fileIndex: fileIndex, title: title,
-                           phase: .failed, progress: 0.45, detail: "moov 等待超时", silent: silent)
-                    return
-                }
-            } else {
-                // 尾部 2MB 优先，再定位 moov
-                let tailLen = min(fileSize, Int64(2 * 1024 * 1024))
-                let tailStart = fileSize - tailLen
-                if !(await waitRange(taskId: taskId, fileIndex: fileIndex, title: title,
-                                     fileSize: fileSize,
-                                     offset: tailStart, length: tailLen, phase: .locatingMoov,
-                                     base: 0.45, span: 0.20, timeout: 120, silent: silent)) {
-                    if Task.isCancelled { return }
-                    update(taskId: taskId, fileIndex: fileIndex, title: title,
-                           phase: .failed, progress: 0.45, detail: "尾部等待超时（源较慢）", silent: silent)
-                    return
-                }
+            DiagnosticsLog.write("[BT流] 开始定位 moov 文件=\(file.path)")
+            let headData = readBytes(taskId: taskId, file: file, offset: 0, length: Int(headLen)) ?? Data()
+            let outcome = await locateMoov(taskId: taskId, fileIndex: fileIndex, title: title,
+                                           file: file, fileSize: fileSize, headData: headData,
+                                           prepOwner: prepOwner, silent: silent)
+            switch outcome {
+            case .cancelled:
+                return
+            case .failed(let message):
                 if Task.isCancelled { return }
-                if let tail = readBytes(taskId: taskId, file: file, offset: tailStart, length: Int(tailLen)),
-                   let box = Self.findMoovInTail(tail, tailStart: tailStart, fileSize: fileSize) {
-                    DiagnosticsLog.write("[BT流] moov 位于尾部 offset=\(box.0) size=\(box.1) → 优先下载 moov")
-                    if !(await waitRange(taskId: taskId, fileIndex: fileIndex, title: title,
-                                         fileSize: fileSize,
-                                         offset: box.0, length: box.1, phase: .waitingMoov,
-                                         base: 0.65, span: 0.35, timeout: 120, silent: silent)) {
-                        if Task.isCancelled { return }
-                        update(taskId: taskId, fileIndex: fileIndex, title: title,
-                               phase: .failed, progress: 0.65, detail: "moov 等待超时", silent: silent)
-                        return
-                    }
-                } else {
-                    moovNote = "（moov 未定位，按需加载）"
-                    DiagnosticsLog.write("[BT流] 未探测到 moov（可能在中部，按需缓冲）")
+                update(taskId: taskId, fileIndex: fileIndex, title: title,
+                       phase: .failed, progress: 0.20, detail: message, silent: silent)
+                DiagnosticsLog.write("[BT流] 准备失败：\(message) 文件=\(file.path)")
+                return
+            case .fallbackPrefetched:
+                moovNote = "（moov 未定位，已预取尾部16MB按需加载）"
+            case .found(let loc):
+                DiagnosticsLog.write("[BT流] moov 定位 来源=\(loc.source) offset=\(loc.offset) size=\(loc.size)")
+                let moovBase = loc.source == "box链" ? 0.40 : 0.55
+                let moovSpan = max(0.05, 1.0 - moovBase)
+                let moovOK = await waitRange(taskId: taskId, fileIndex: fileIndex, title: title,
+                                             fileSize: fileSize, offset: loc.offset, length: loc.size,
+                                             phase: .waitingMoov, base: moovBase, span: moovSpan,
+                                             timeout: 180, silent: silent, owner: prepOwner)
+                if Task.isCancelled { return }
+                if !moovOK {
+                    update(taskId: taskId, fileIndex: fileIndex, title: title,
+                           phase: .failed, progress: moovBase, detail: "moov 等待超时（源较慢）", silent: silent)
+                    DiagnosticsLog.write("[BT流] 准备失败：moov 等待超时 文件=\(file.path)")
+                    return
                 }
             }
         }
@@ -305,57 +379,4 @@ final class BtPlaybackCoordinator: ObservableObject {
         return "\(bytes)B"
     }
 
-    static func findMoovInHead(_ data: Data, fileSize: Int64) -> (Int64, Int64)? {
-        var pos = 0
-        let n = data.count
-        while pos + 8 <= n {
-            let bytes = [UInt8](data[pos..<min(pos + 16, n)])
-            guard bytes.count >= 8 else { break }
-            let size32 = (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
-            let type = String(bytes: bytes[4..<8], encoding: .ascii) ?? ""
-            var boxSize = Int64(size32)
-            var header = 8
-            if size32 == 1, bytes.count >= 16 {
-                var large: UInt64 = 0
-                for i in 8..<16 { large = (large << 8) | UInt64(bytes[i]) }
-                boxSize = Int64(large)
-                header = 16
-            } else if size32 == 0 {
-                boxSize = fileSize - Int64(pos)
-            }
-            guard boxSize >= header else { break }
-            if type == "moov" {
-                return (Int64(pos), boxSize)
-            }
-            let next = Int64(pos) + boxSize
-            if next >= fileSize { break }
-            if next >= Int64(n) { break }
-            pos = Int(next)
-        }
-        return nil
-    }
-
-    static func findMoovInTail(_ data: Data, tailStart: Int64, fileSize: Int64) -> (Int64, Int64)? {
-        let bytes = [UInt8](data)
-        guard bytes.count > 12 else { return nil }
-        let m0: UInt8 = 0x6d, m1: UInt8 = 0x6f, m2: UInt8 = 0x6f, m3: UInt8 = 0x76
-        var i = bytes.count - 8
-        while i >= 4 {
-            if bytes[i] == m0, bytes[i + 1] == m1, bytes[i + 2] == m2, bytes[i + 3] == m3 {
-                let sizePos = i - 4
-                if sizePos >= 0 {
-                    let size32 = (UInt32(bytes[sizePos]) << 24) | (UInt32(bytes[sizePos + 1]) << 16)
-                        | (UInt32(bytes[sizePos + 2]) << 8) | UInt32(bytes[sizePos + 3])
-                    if size32 >= 8 {
-                        let absStart = tailStart + Int64(sizePos)
-                        if absStart + Int64(size32) <= fileSize {
-                            return (absStart, Int64(size32))
-                        }
-                    }
-                }
-            }
-            i -= 1
-        }
-        return nil
-    }
 }

@@ -54,49 +54,69 @@ final class BtLayoutStore {
     }
 }
 
-// MARK: - 播放感知调度器
+// MARK: - 播放感知调度器（多 owner 合并）
 
-/// 把播放窗口（当前位置前 2MB ~ 后 16MB）的分片设为最高优先级（set_piece_deadline）
+/// 每条播放流/准备任务各自持有 owner 窗口；BtBridge 合并所有 owner 的 piece deadline，
+/// 1 字节探测、全文件 GET、并发 Range 不再互相覆盖/清空优先级。
 final class BtScheduler {
     static let shared = BtScheduler()
     private let lock = NSLock()
-    private var last: [String: (fileIndex: Int, center: Int64)] = [:]
+    private var lastWindow: [String: (fileIndex: Int, center: Int64)] = [:]
     private let ahead: Int64 = 16 * 1024 * 1024
     private let behind: Int64 = 2 * 1024 * 1024
-    private let minShift: Int64 = 2 * 1024 * 1024
     private let seekJump: Int64 = 4 * 1024 * 1024
+
+    private var debugEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "bt.debug.priorityLog")
+    }
 
     private init() {}
 
-    func note(taskId: String, fileIndex: Int, offset: Int64, force: Bool = false) {
-        let center = max(0, offset)
+    /// 更新某条流连接的播放窗口（当前位置前 2MB ~ 后 16MB）
+    func updateStream(taskId: String, owner: String, fileIndex: Int, center: Int64) {
+        let c = max(0, center)
+        let start = max(0, c - behind)
+        let length = (c - start) + ahead
+        BtBridge.setPriorityRange(taskId, owner: owner, fileIndex: Int32(fileIndex),
+                                  offset: start, length: length, deadlineMs: 0)
         lock.lock()
-        let prev = last[taskId]
-        if !force, let prev, prev.fileIndex == fileIndex,
-           abs(prev.center - center) < minShift {
-            lock.unlock()
-            return
-        }
-        last[taskId] = (fileIndex, center)
+        let prev = lastWindow[owner]
+        lastWindow[owner] = (fileIndex, c)
         lock.unlock()
-        let start = max(0, center - behind)
-        let length = (center - start) + ahead
-        BtBridge.prioritizeRange(taskId, fileIndex: Int32(fileIndex), offset: start, length: length)
         let taskShort = String(taskId.prefix(8))
+        let ownerShort = Self.shortOwner(owner)
         if let prev {
             if prev.fileIndex != fileIndex {
-                DiagnosticsLog.write("[BT流] 调度窗口切换文件 文件=\(prev.fileIndex)→\(fileIndex) 位置=\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
-            } else if abs(prev.center - center) >= seekJump {
-                DiagnosticsLog.write("[BT流] 调度窗口跳转（seek） 位置=\(prev.center)→\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
+                DiagnosticsLog.write("[BT流] 调度窗口切换文件 owner=\(ownerShort) 文件=\(prev.fileIndex)→\(fileIndex) 位置=\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
+            } else if abs(prev.center - c) >= seekJump || debugEnabled {
+                DiagnosticsLog.write("[BT流] 调度窗口更新 owner=\(ownerShort) 位置=\(prev.center)→\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
             }
-        } else if force {
-            DiagnosticsLog.write("[BT流] 调度窗口初始化 文件=\(fileIndex) 位置=\(center) 窗口=\(start)~\(start + length) task=\(taskShort)")
+        } else {
+            DiagnosticsLog.write("[BT流] 调度窗口初始化 owner=\(ownerShort) 文件=\(fileIndex) 位置=\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
         }
     }
 
+    /// 释放单条流 owner（客户端断开/seek 取消/完成）
+    func remove(taskId: String, owner: String) {
+        lock.lock()
+        lastWindow.removeValue(forKey: owner)
+        lock.unlock()
+        BtBridge.removePriorityRange(taskId, owner: owner)
+    }
+
+    /// 清理某任务的全部调度窗口
     func clear(taskId: String) {
-        lock.lock(); last.removeValue(forKey: taskId); lock.unlock()
-        BtBridge.resetPriorities(taskId)
+        lock.lock()
+        lastWindow.removeAll()
+        lock.unlock()
+        BtBridge.clearPriorityRanges(taskId)
+    }
+
+    private static func shortOwner(_ owner: String) -> String {
+        if let range = owner.range(of: ":", options: .backwards) {
+            return String(owner[range.upperBound...])
+        }
+        return owner
     }
 }
 
@@ -243,9 +263,17 @@ final class BtStreamServer {
                             completion: .contentProcessed { _ in connection.cancel() })
             return
         }
-        BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: rangeStart, force: true)
+        // 1 字节/极小范围探测（如 AVPlayer 的 range=0-1）不注册调度 owner，避免把尾部/播放窗口优先级冲掉
+        let isTinyProbe = length <= 16 * 1024
+        let priorityOwner: String? = isTinyProbe
+            ? nil
+            : "stream:\(fileIndex):\(UUID().uuidString.prefix(8))"
+        if isTinyProbe && UserDefaults.standard.bool(forKey: "bt.debug.priorityLog") {
+            DiagnosticsLog.write("[BT流] 忽略探测调度 文件=\(fileIndex) range=\(rangeStart)-\(rangeEnd) len=\(length)")
+        }
+        let pieceLength = BtLayoutStore.shared.layout(taskId: taskId)?.pieceLength ?? 0
         streamLoop(connection: connection, taskId: taskId, fileIndex: fileIndex, file: file,
-                   start: rangeStart, end: rangeEnd)
+                   start: rangeStart, end: rangeEnd, pieceLength: pieceLength, owner: priorityOwner)
     }
 
     private final class Flag {
@@ -256,7 +284,8 @@ final class BtStreamServer {
     }
 
     private func streamLoop(connection: NWConnection, taskId: String, fileIndex: Int,
-                            file: BtLayout.File, start: Int64, end: Int64) {
+                            file: BtLayout.File, start: Int64, end: Int64,
+                            pieceLength: Int64, owner: String?) {
         let cancelled = Flag()
         connection.stateUpdateHandler = { state in
             switch state {
@@ -273,30 +302,57 @@ final class BtStreamServer {
             connection.cancel()
             return
         }
-        defer { try? fh.close() }
+        defer {
+            if let owner { BtScheduler.shared.remove(taskId: taskId, owner: owner) }
+            try? fh.close()
+        }
         let taskShort = String(taskId.prefix(8))
         var cursor = start
         let chunk: Int64 = 256 * 1024
         var totalWait: TimeInterval = 0
         var notifiedStall = false
         while cursor <= end && !cancelled.get() {
-            let want = min(chunk, end - cursor + 1)
+            var want = min(chunk, end - cursor + 1)
+            // 按当前 piece 边界切块：避免 256KB 跨入未完成的下一片导致整块阻塞（128.log 80F46 off≈10MB 卡住）
+            if pieceLength > 0 {
+                let absPos = file.offset + cursor
+                let pieceIndex = absPos / pieceLength
+                let pieceEndAbs = (pieceIndex + 1) * pieceLength - 1
+                let bytesToPieceEnd = pieceEndAbs - absPos + 1
+                if bytesToPieceEnd > 0 {
+                    want = min(want, bytesToPieceEnd)
+                }
+            }
+            guard want > 0 else { break }
+
+            if let owner {
+                BtScheduler.shared.updateStream(taskId: taskId, owner: owner,
+                                                fileIndex: fileIndex, center: cursor)
+            }
             let waitStart = Date()
             let deadline = waitStart.addingTimeInterval(120)
+            var lastPriorityAt = waitStart
             var ready = false
             var lastLogAt: Date?
+            let pieceNo = pieceLength > 0 ? (file.offset + cursor) / pieceLength : -1
             while !cancelled.get() {
                 if BtBridge.rangeReady(taskId, fileIndex: Int32(fileIndex), offset: cursor, length: want) {
                     ready = true
                     break
                 }
+                // 等待期间保持本连接 owner 有效（防止被其它 owner 淘汰/清理后无人补回）
+                if let owner, Date().timeIntervalSince(lastPriorityAt) >= 2.0 {
+                    BtScheduler.shared.updateStream(taskId: taskId, owner: owner,
+                                                    fileIndex: fileIndex, center: cursor)
+                    lastPriorityAt = Date()
+                }
                 let waited = Date().timeIntervalSince(waitStart)
                 if waited > 1.0, lastLogAt == nil {
                     lastLogAt = Date()
-                    DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
+                    DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
                 } else if let lastAt = lastLogAt, Date().timeIntervalSince(lastAt) >= 5.0 {
                     lastLogAt = Date()
-                    DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
+                    DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
                 }
                 if waited > 4.0, !notifiedStall {
                     notifiedStall = true
@@ -309,7 +365,7 @@ final class BtStreamServer {
             }
             guard ready else {
                 if !cancelled.get() {
-                    DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor)")
+                    DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor) piece=\(pieceNo)")
                 } else {
                     DiagnosticsLog.write("[BT流] 客户端断开（seek/关闭），停止旧连接 file=\(fileIndex) off=\(cursor)")
                 }
@@ -337,7 +393,6 @@ final class BtStreamServer {
             })
             sem.wait()
             cursor += Int64(data.count)
-            BtScheduler.shared.note(taskId: taskId, fileIndex: fileIndex, offset: cursor)
         }
         if totalWait > 1.0 {
             DiagnosticsLog.write("[BT流] 连接结束 文件=\(fileIndex) 位置=\(cursor)/\(end) 累计等待=\(String(format: "%.1f", totalWait))s task=\(taskShort)")

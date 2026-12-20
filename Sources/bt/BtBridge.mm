@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <fstream>
 #include <exception>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -39,7 +40,17 @@ static std::vector<std::pair<std::string, lt::info_hash_t>> gPending; // 等待 
 static std::map<std::string, std::string> gLastStatus;       // 状态变化日志节流
 static std::map<std::string, double> gLastStatusAt;          // 上次写状态日志的时间
 static std::map<std::string, double> gLastHealthAt;          // 上次写连接健康日志的时间
-static std::map<std::string, std::set<int>> gDeadlines;      // 播放窗口：已设 deadline 的分片集合
+struct BtPriorityRange {
+    int fileIndex = -1;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int deadlineMs = 0;
+    double updatedAt = 0;
+};
+// taskId -> (owner -> range)，多窗口合并；不再使用单一 gDeadlines
+static std::map<std::string, std::map<std::string, BtPriorityRange>> gPriorityRanges;
+// taskId -> (piece -> 已下发的 deadlineMs)，用于增量 diff，避免误清其它 owner 的 piece
+static std::map<std::string, std::map<int, int>> gAppliedDeadlines;
 static std::map<std::string, std::set<int>> gSelected;       // 每个任务已选中的文件 index
 static std::map<std::string, double> gLastResumeAt;          // 上次触发 save_resume_data 的时间
 static std::set<std::string> gUserPaused;                    // 用户手动暂停的任务（需强制停止，清 auto_managed）
@@ -85,6 +96,163 @@ static void BTLog(NSString *msg) {
 static void bt_ensure_queue(void) {
     if (!gQueue) {
         gQueue = dispatch_queue_create("bt.bridge", DISPATCH_QUEUE_SERIAL);
+    }
+}
+
+static bool bt_priority_debug_enabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    return [ud objectForKey:@"bt.debug.priorityLog"] ? [ud boolForKey:@"bt.debug.priorityLog"] : NO;
+}
+
+static bool bt_file_selected(const std::string &tid, int fileIndex) {
+    auto sit = gSelected.find(tid);
+    if (sit == gSelected.end() || sit->second.empty()) { return true; }
+    return sit->second.find(fileIndex) != sit->second.end();
+}
+
+static void bt_clear_priority_state(const std::string &tid);
+
+/// 合并某任务所有 owner 的窗口，增量更新 piece deadline：
+///  - 同一 piece 被多个 owner 覆盖时取最小 deadlineMs
+///  - 只 reset 不再被任何 owner 覆盖的 piece
+static void bt_recompute_priorities(const std::string &tid, const lt::torrent_handle &handle, const char *reason = "") {
+    try {
+        if (!handle.is_valid()) { return; }
+        auto ti = handle.torrent_file();
+        if (!ti) { return; }
+        auto fs = ti->files();
+        int pieceLen = fs.piece_length();
+        if (pieceLen <= 0) { return; }
+        int numPieces = fs.num_pieces();
+        if (numPieces <= 0) { return; }
+
+        std::map<int, int> desired;
+        auto rit = gPriorityRanges.find(tid);
+        if (rit != gPriorityRanges.end()) {
+            for (auto &kv : rit->second) {
+                const BtPriorityRange &r = kv.second;
+                if (r.fileIndex < 0 || r.fileIndex >= fs.num_files()) { continue; }
+                if (!bt_file_selected(tid, r.fileIndex)) { continue; }
+                int64_t fileOffset = fs.file_offset(r.fileIndex);
+                int64_t fileSize = fs.file_size(r.fileIndex);
+                int64_t relStart = std::max<int64_t>(0, r.offset);
+                int64_t relEnd = std::min<int64_t>(fileSize, relStart + std::max<int64_t>(1, r.length));
+                if (relEnd <= relStart) { continue; }
+                int64_t absStart = fileOffset + relStart;
+                int64_t absEnd = fileOffset + relEnd - 1;
+                int first = (int)(absStart / pieceLen);
+                int last = (int)(absEnd / pieceLen);
+                if (first < 0) { first = 0; }
+                if (last >= numPieces) { last = numPieces - 1; }
+                for (int p = first; p <= last; p++) {
+                    auto dit = desired.find(p);
+                    if (dit == desired.end() || r.deadlineMs < dit->second) {
+                        desired[p] = r.deadlineMs;
+                    }
+                }
+            }
+        }
+
+        auto &old = gAppliedDeadlines[tid];
+        std::map<int, int> next;
+        bool changed = false;
+        for (auto &kv : desired) {
+            int p = kv.first;
+            int d = kv.second;
+            if (p < 0 || p >= numPieces) { continue; }
+            if (handle.have_piece(lt::piece_index_t(p))) { continue; }
+            auto oit = old.find(p);
+            if (oit == old.end() || oit->second != d) {
+                handle.set_piece_deadline(lt::piece_index_t(p), d);
+                changed = true;
+            }
+            next[p] = d;
+        }
+        for (auto &kv : old) {
+            int p = kv.first;
+            if (next.find(p) == next.end()) {
+                if (p >= 0 && p < numPieces && !handle.have_piece(lt::piece_index_t(p))) {
+                    handle.reset_piece_deadline(lt::piece_index_t(p));
+                }
+                changed = true;
+            }
+        }
+        old = next;
+        if (bt_priority_debug_enabled() && changed) {
+            size_t ownerCount = (rit != gPriorityRanges.end()) ? rit->second.size() : 0;
+            BTLog([NSString stringWithFormat:@"[BT] 优先级更新 task=%@ owners=%zu appliedPieces=%zu desiredPieces=%zu reason=%s",
+                   [NSString stringWithUTF8String:tid.c_str()], ownerCount,
+                   next.size(), desired.size(), reason ? reason : ""]);
+        }
+    } catch (std::exception const &e) {
+        BTLog([NSString stringWithFormat:@"[BT] 优先级重算异常: %s", e.what()]);
+    } catch (...) {
+        BTLog(@"[BT] 优先级重算未知异常");
+    }
+}
+
+static void bt_clear_priority_state(const std::string &tid) {
+    try {
+        auto hit = gHandles.find(tid);
+        if (hit != gHandles.end() && hit->second.is_valid()) {
+            auto ait = gAppliedDeadlines.find(tid);
+            if (ait != gAppliedDeadlines.end()) {
+                for (auto &kv : ait->second) {
+                    hit->second.reset_piece_deadline(lt::piece_index_t(kv.first));
+                }
+            }
+        }
+    } catch (...) {}
+    gAppliedDeadlines.erase(tid);
+    gPriorityRanges.erase(tid);
+    if (bt_priority_debug_enabled()) {
+        BTLog([NSString stringWithFormat:@"[BT] 优先级清理 task=%@", [NSString stringWithUTF8String:tid.c_str()]]);
+    }
+}
+
+static void bt_set_priority_range(const std::string &tid,
+                                  const std::string &owner,
+                                  int fileIndex,
+                                  int64_t offset,
+                                  int64_t length,
+                                  int deadlineMs) {
+    try {
+        auto hit = gHandles.find(tid);
+        if (hit == gHandles.end() || !hit->second.is_valid()) { return; }
+        lt::torrent_handle handle = hit->second;
+        auto ti = handle.torrent_file();
+        if (!ti) { return; }
+        auto fs = ti->files();
+        if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
+        if (!bt_file_selected(tid, fileIndex)) { return; }
+        auto &owners = gPriorityRanges[tid];
+        BtPriorityRange r;
+        r.fileIndex = fileIndex;
+        r.offset = std::max<int64_t>(0, offset);
+        r.length = std::max<int64_t>(1, length);
+        r.deadlineMs = std::max(0, deadlineMs);
+        r.updatedAt = CFAbsoluteTimeGetCurrent();
+        owners[owner] = r;
+        // 限制每任务 owner 数，避免大量历史连接窗口堆积；优先保留 prep: 元数据窗口
+        const size_t kMaxOwners = 8;
+        while (owners.size() > kMaxOwners) {
+            std::string victim;
+            double oldest = std::numeric_limits<double>::max();
+            for (auto &kv : owners) {
+                if (kv.first.rfind("prep:", 0) == 0) { continue; }
+                if (kv.second.updatedAt <= oldest) {
+                    oldest = kv.second.updatedAt;
+                    victim = kv.first;
+                }
+            }
+            if (victim.empty()) { break; }
+            owners.erase(victim);
+        }
+        bt_recompute_priorities(tid, handle, "setPriorityRange");
+    } catch (std::exception const &e) {
+        BTLog([NSString stringWithFormat:@"[BT] setPriorityRange 异常: %s", e.what()]);
+    } catch (...) {
+        BTLog(@"[BT] setPriorityRange 未知异常");
     }
 }
 
@@ -477,6 +645,8 @@ static void (^_onLog)(NSString *) = nil;
     std::string tid = taskId ? taskId.UTF8String : "";
     dispatch_async(gQueue, ^{
         try {
+            // 先清理该任务的优先级（在移除 handle 前 reset deadline），再移除 torrent
+            bt_clear_priority_state(tid);
             auto it = gHandles.find(tid);
             if (it != gHandles.end() && gSession) {
                 gSession->remove_torrent(it->second);
@@ -485,7 +655,6 @@ static void (^_onLog)(NSString *) = nil;
             for (auto iter = gPending.begin(); iter != gPending.end(); ++iter) {
                 if (iter->first == tid) { gPending.erase(iter); break; }
             }
-            gDeadlines.erase(tid);
             gSelected.erase(tid);
             gUserPaused.erase(tid);
             gBackgroundPaused.erase(tid);
@@ -570,71 +739,59 @@ static void (^_onLog)(NSString *) = nil;
 }
 
 + (void)prioritizeRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length {
+    // 兼容旧调用：单窗口，用独立 owner 覆盖（新的多 owner 调度不再使用此路径）
+    [self setPriorityRange:taskId owner:@"legacy" fileIndex:fileIndex offset:offset length:length deadlineMs:0];
+}
+
++ (void)setPriorityRange:(NSString *)taskId
+                   owner:(NSString *)owner
+               fileIndex:(int)fileIndex
+                  offset:(int64_t)offset
+                  length:(int64_t)length
+              deadlineMs:(int)deadlineMs {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    std::string own = (owner && owner.length > 0) ? owner.UTF8String : "legacy";
+    dispatch_async(gQueue, ^{
+        bt_set_priority_range(tid, own, fileIndex, offset, length, deadlineMs);
+    });
+}
+
++ (void)removePriorityRange:(NSString *)taskId owner:(NSString *)owner {
+    bt_ensure_queue();
+    std::string tid = taskId ? taskId.UTF8String : "";
+    std::string own = (owner && owner.length > 0) ? owner.UTF8String : "legacy";
+    dispatch_async(gQueue, ^{
+        try {
+            auto hit = gHandles.find(tid);
+            auto rit = gPriorityRanges.find(tid);
+            if (rit != gPriorityRanges.end()) {
+                rit->second.erase(own);
+                if (rit->second.empty()) { gPriorityRanges.erase(rit); }
+            } else {
+                gPriorityRanges.erase(tid);
+            }
+            if (hit != gHandles.end() && hit->second.is_valid()) {
+                bt_recompute_priorities(tid, hit->second, "removePriorityRange");
+            } else {
+                gAppliedDeadlines.erase(tid);
+            }
+        } catch (std::exception const &e) {
+            BTLog([NSString stringWithFormat:@"[BT] removePriorityRange 异常: %s", e.what()]);
+        } catch (...) {}
+    });
+}
+
++ (void)clearPriorityRanges:(NSString *)taskId {
     bt_ensure_queue();
     std::string tid = taskId ? taskId.UTF8String : "";
     dispatch_async(gQueue, ^{
-        try {
-            auto it = gHandles.find(tid);
-            if (it == gHandles.end() || !it->second.is_valid()) { return; }
-            lt::torrent_handle handle = it->second;
-            auto ti = handle.torrent_file();
-            if (!ti) { return; }
-            auto fs = ti->files();
-            if (fileIndex < 0 || fileIndex >= fs.num_files()) { return; }
-            // 未选中的文件不参与播放优先调度（避免把未选文件的片抢下来）
-            {
-                auto sit = gSelected.find(tid);
-                if (sit != gSelected.end() && !sit->second.empty()
-                    && sit->second.find(fileIndex) == sit->second.end()) { return; }
-            }
-            int64_t fileOffset = fs.file_offset(fileIndex);
-            int64_t fileSize = fs.file_size(fileIndex);
-            int64_t relStart = std::max<int64_t>(0, offset);
-            int64_t relEnd = std::min<int64_t>(fileSize, relStart + std::max<int64_t>(1, length));
-            if (relEnd <= relStart) { return; }
-            int64_t absStart = fileOffset + relStart;
-            int64_t absEnd = fileOffset + relEnd - 1;
-            int64_t pieceLen = fs.piece_length();
-            if (pieceLen <= 0) { return; }
-            int first = (int)(absStart / pieceLen);
-            int last = (int)(absEnd / pieceLen);
-            std::set<int> next;
-            for (int p = first; p <= last; p++) { next.insert(p); }
-            auto &prev = gDeadlines[tid];
-            for (int p : prev) {
-                if (next.find(p) == next.end()) {
-                    handle.reset_piece_deadline(lt::piece_index_t(p));
-                }
-            }
-            for (int p : next) {
-                if (!handle.have_piece(lt::piece_index_t(p))) {
-                    handle.set_piece_deadline(lt::piece_index_t(p), 0);
-                }
-            }
-            gDeadlines[tid] = next;
-        } catch (std::exception const &e) {
-            BTLog([NSString stringWithFormat:@"[BT] prioritizeRange 异常: %s", e.what()]);
-        } catch (...) {
-            BTLog(@"[BT] prioritizeRange 未知异常");
-        }
+        bt_clear_priority_state(tid);
     });
 }
 
 + (void)resetPriorities:(NSString *)taskId {
-    bt_ensure_queue();
-    std::string tid = taskId ? taskId.UTF8String : "";
-    dispatch_async(gQueue, ^{
-        try {
-            auto it = gHandles.find(tid);
-            if (it != gHandles.end() && it->second.is_valid()) {
-                lt::torrent_handle handle = it->second;
-                for (int p : gDeadlines[tid]) {
-                    handle.reset_piece_deadline(lt::piece_index_t(p));
-                }
-            }
-            gDeadlines.erase(tid);
-        } catch (...) {}
-    });
+    [self clearPriorityRanges:taskId];
 }
 
 #pragma mark - M1：只下所选文件 / 进度 / 断点续传
@@ -661,11 +818,21 @@ static void (^_onLog)(NSString *) = nil;
                     sel.insert(idx);
                 }
             }
-            // 变更选择时清掉旧 deadline，避免继续优先未选文件
-            for (int p : gDeadlines[tid]) { handle.reset_piece_deadline(lt::piece_index_t(p)); }
-            gDeadlines.erase(tid);
+            // 变更选择时去掉未选文件的 owner 窗口，再按剩余窗口重算（不粗暴清掉全部）
+            auto rit = gPriorityRanges.find(tid);
+            if (rit != gPriorityRanges.end()) {
+                for (auto iter = rit->second.begin(); iter != rit->second.end();) {
+                    if (sel.find(iter->second.fileIndex) == sel.end()) {
+                        iter = rit->second.erase(iter);
+                    } else {
+                        ++iter;
+                    }
+                }
+                if (rit->second.empty()) { gPriorityRanges.erase(rit); }
+            }
             gSelected[tid] = sel;
             handle.prioritize_files(prio);
+            bt_recompute_priorities(tid, handle, "setSelectedFiles");
             BTLog([NSString stringWithFormat:@"[BT] 选择文件 %lu/%d 个 @%@",
                    (unsigned long)sel.size(), n, taskId]);
         } catch (std::exception const &e) {
