@@ -6,14 +6,6 @@ struct FollowListView: View {
     @State private var checking = false
     @State private var missingTarget: FollowItem?
     @State private var coverTarget: FollowItem?
-    @State private var browserContext: BrowserContext?
-
-    struct BrowserContext: Identifiable {
-        let id = UUID()
-        let itemID: UUID
-        let episode: Int
-        let url: URL
-    }
 
     @ObservedObject private var scheduler = FollowScheduler.shared
 
@@ -67,11 +59,6 @@ struct FollowListView: View {
         }
         .sheet(item: $coverTarget) { item in
             CoverEditSheet(item: item)
-        }
-        .sheet(item: $browserContext) { context in
-            WebSnifferBrowser(initialURL: context.url,
-                              backfillItemID: context.itemID,
-                              backfillEpisode: context.episode)
         }
         .task { await FollowScheduler.shared.checkAll(force: false) }
     }
@@ -344,7 +331,7 @@ struct FollowListView: View {
 
     private func openInBrowser(_ item: FollowItem, episode: Int, pageURL: String) {
         guard let url = URL(string: pageURL) else { return }
-        browserContext = BrowserContext(itemID: item.id, episode: episode, url: url)
+        BrowserPresenter.shared.open(url: url, backfillItemID: item.id, backfillEpisode: episode)
         DiagnosticsLog.write("[追更] 打开该集页面 第 " + String(episode) + " 集 → " + pageURL)
     }
 
@@ -364,14 +351,6 @@ struct MissingEpisodesSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<Int> = []
     @State private var loaded = false
-    @State private var browserTarget: BrowserTarget?
-
-    struct BrowserTarget: Identifiable {
-        let id = UUID()
-        let item: FollowItem
-        let episode: Int
-        let url: URL
-    }
 
     private var list: [(episode: Int, media: String?, page: String?, owned: Bool)] {
         FollowScheduler.shared.episodeRows(for: item)
@@ -412,7 +391,10 @@ struct MissingEpisodesSheet: View {
                             Spacer()
                             Button("打开该集") {
                                 if let page = row.page, let url = URL(string: page) {
-                                    browserTarget = BrowserTarget(item: item, episode: row.episode, url: url)
+                                    BrowserPresenter.shared.open(url: url,
+                                                                 backfillItemID: item.id,
+                                                                 backfillEpisode: row.episode)
+                                    dismiss()
                                 }
                             }
                             .font(.caption)
@@ -474,11 +456,6 @@ struct MissingEpisodesSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .sheet(item: $browserTarget) { target in
-            WebSnifferBrowser(initialURL: target.url,
-                              backfillItemID: target.item.id,
-                              backfillEpisode: target.episode)
-        }
         .onAppear {
             if !loaded {
                 loaded = true

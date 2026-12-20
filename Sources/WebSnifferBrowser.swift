@@ -1204,13 +1204,16 @@ struct WebSnifferBrowser: View {
     private let initialURL: URL?
     private let backfillItemID: UUID?
     private let backfillEpisode: Int?
+    private let onClose: (() -> Void)?
 
     init(initialURL: URL? = nil,
          backfillItemID: UUID? = nil,
-         backfillEpisode: Int? = nil) {
+         backfillEpisode: Int? = nil,
+         onClose: (() -> Void)? = nil) {
         self.initialURL = initialURL
         self.backfillItemID = backfillItemID
         self.backfillEpisode = backfillEpisode
+        self.onClose = onClose
     }
 
     static let coverInstallScript = """
@@ -1612,17 +1615,15 @@ struct WebSnifferBrowser: View {
                 }
                 bottomBar
             }
-            // 浏览网页时悬浮播放窗保持可见（与主界面共享同一个播放器）
-            if playback.isActive, !playback.isFullscreen {
-                MiniPlayerWindow(store: playback)
-            }
             }
             .onDisappear { playback.ensurePlaying() }
             .navigationTitle("找视频")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        if let onClose { onClose() } else { dismiss() }
+                    }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     if showUndoOverlay {
@@ -1798,7 +1799,9 @@ struct WebSnifferBrowser: View {
                     QueueOverviewSheet()
                 case .btTasks:
                     NavigationStack {
-                        BtTaskListView(isSheetRoot: true)
+                        BtTaskListView(isSheetRoot: true, onRequestClose: {
+                            sheetRoute = nil
+                        })
                     }
                 case .headers:
                     HeadersSettingsView()

@@ -24,6 +24,7 @@ struct ContentView: View {
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
     @AppStorage("bt.enabled") private var btEnabled = true
     @ObservedObject private var followStore = FollowStore.shared
+    @StateObject private var browserPresenter = BrowserPresenter.shared
     @State private var pendingLargeConvert: VideoItem?
 
 
@@ -31,6 +32,9 @@ struct ContentView: View {
     @State private var pendingToast: String?
     @State private var showAdd = false
     @State private var showBrowser = false
+    @State private var browserInitialURL: URL?
+    @State private var browserBackfillItemID: UUID?
+    @State private var browserBackfillEpisode: Int?
     @State private var showHeaders = false
     @State private var showImporter = false
     @State private var showOrphanSheet = false
@@ -49,6 +53,7 @@ struct ContentView: View {
     @State private var showBtTasks = false
 
     var body: some View {
+        ZStack(alignment: .topLeading) {
         NavigationStack {
             List {
                 if let message = library.errorMessage {
@@ -256,7 +261,7 @@ struct ContentView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button { showBrowser = true } label: {
+                        Button { openBrowser() } label: {
                             Label("浏览器找视频", systemImage: "safari")
                         }
                         Button { showAdd = true } label: {
@@ -461,9 +466,6 @@ struct ContentView: View {
                     }
                 }
             }
-            .fullScreenCover(isPresented: $showBrowser) {
-                WebSnifferBrowser()
-            }
             .sheet(isPresented: $showHeaders) {
                 HeadersSettingsView()
             }
@@ -480,14 +482,6 @@ struct ContentView: View {
             }
             .sheet(item: $shareItem) { item in
                 ShareSheet(items: [item.url])
-            }
-            .fullScreenCover(isPresented: $playback.isFullscreen) {
-                PlayerView(store: playback)
-            }
-            .overlay(alignment: .topLeading) {
-                if playback.isActive, !playback.isFullscreen {
-                    MiniPlayerWindow(store: playback)
-                }
             }
             .onAppear {
                 playback.onProgress = { id, seconds in
@@ -512,6 +506,40 @@ struct ContentView: View {
                 showToast(notice)
             }
         }
+        // C1 根容器：浏览器与播放器统一呈现，避免播放器被浏览器/弹层遮挡
+        if showBrowser {
+            WebSnifferBrowser(initialURL: browserInitialURL,
+                              backfillItemID: browserBackfillItemID,
+                              backfillEpisode: browserBackfillEpisode,
+                              onClose: { showBrowser = false })
+                .zIndex(10)
+        }
+        if playback.isActive, !playback.isFullscreen {
+            MiniPlayerWindow(store: playback)
+                .zIndex(20)
+        }
+        }
+        .fullScreenCover(isPresented: $playback.isFullscreen) {
+            PlayerView(store: playback)
+        }
+        .onChange(of: browserPresenter.request) { req in
+            guard let req else { return }
+            browserInitialURL = req.url
+            browserBackfillItemID = req.backfillItemID
+            browserBackfillEpisode = req.backfillEpisode
+            showBrowser = true
+            let id = req.id
+            DispatchQueue.main.async { browserPresenter.consume(id) }
+        }
+    }
+
+    private func openBrowser(initialURL: URL? = nil,
+                             backfillItemID: UUID? = nil,
+                             backfillEpisode: Int? = nil) {
+        browserInitialURL = initialURL
+        browserBackfillItemID = backfillItemID
+        browserBackfillEpisode = backfillEpisode
+        showBrowser = true
     }
 
     private func toggleSelection(_ item: VideoItem) {
