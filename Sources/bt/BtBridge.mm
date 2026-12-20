@@ -44,6 +44,17 @@ static std::map<std::string, std::set<int>> gSelected;       // 每个任务已�
 static std::map<std::string, double> gLastResumeAt;          // 上次触发 save_resume_data 的时间
 static std::set<std::string> gUserPaused;                    // 用户手动暂停的任务（需强制停止，清 auto_managed）
 static std::set<std::string> gBackgroundPaused;              // 因退后台被暂停的任务（回前台恢复）
+struct BtPeerStats {
+    int total = 0;
+    int connecting = 0;
+    int handshaking = 0;
+    int connected = 0;
+    int seeds = 0;
+    int choked = 0;
+    int unchoked = 0;
+    int utp = 0;
+};
+static std::map<std::string, BtPeerStats> gPeerStats;        // 最近一次连接健康统计（供状态回传）
 static dispatch_queue_t gQueue = nullptr;
 
 /// 对用户手动暂停的任务应用"强制停止"语义：清 auto_managed，否则队列管理器会自动恢复
@@ -54,7 +65,8 @@ static void bt_apply_user_paused(const std::string &tid, const lt::torrent_handl
             h.pause();
         }
         int maxPeers = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"bt.exp.maxPeers"];
-        if (maxPeers > 0) { h.set_max_connections(maxPeers); }
+        // 0/负数表示恢复 libtorrent 默认（不限，仍受全局 connections_limit 约束）
+        h.set_max_connections(maxPeers > 0 ? maxPeers : -1);
     } catch (...) {}
 }
 
@@ -260,28 +272,30 @@ static void bt_poll(void) {
                     BTLog([NSString stringWithFormat:@"[BT] 状态 taskId=%@ %s", tid, summary.c_str()]);
                 }
 
-                // 每 5 秒输出一次连接健康诊断
+                // 每 5 秒更新一次连接健康统计（同时缓存给 UI/状态回传：已连/未choke/种子等）
                 auto healthTime = gLastHealthAt.find(taskId);
                 if (healthTime == gLastHealthAt.end() || now - healthTime->second >= 5.0) {
                     gLastHealthAt[taskId] = now;
                     try {
                         std::vector<lt::peer_info> peers;
                         handle.get_peer_info(peers);
-                        int total = (int)peers.size();
-                        int connecting = 0, handshaking = 0, seeds = 0, choked = 0, unchoked = 0, utp = 0;
+                        BtPeerStats stats;
+                        stats.total = (int)peers.size();
                         long long downSum = 0;
                         for (const auto &p : peers) {
-                            if (p.flags & lt::peer_info::connecting) { connecting++; continue; }
-                            if (p.flags & lt::peer_info::handshake) { handshaking++; continue; }
-                            if (p.flags & lt::peer_info::seed) { seeds++; }
-                            if (p.flags & lt::peer_info::remote_choked) { choked++; } else { unchoked++; }
-                            if (p.flags & lt::peer_info::utp_socket) { utp++; }
+                            if (p.flags & lt::peer_info::connecting) { stats.connecting++; continue; }
+                            if (p.flags & lt::peer_info::handshake) { stats.handshaking++; continue; }
+                            stats.connected++;
+                            if (p.flags & lt::peer_info::seed) { stats.seeds++; }
+                            if (p.flags & lt::peer_info::remote_choked) { stats.choked++; } else { stats.unchoked++; }
+                            if (p.flags & lt::peer_info::utp_socket) { stats.utp++; }
                             downSum += p.down_speed;
                         }
+                        gPeerStats[taskId] = stats;
                         BTLog([NSString stringWithFormat:
                                @"[BT] 连接健康 taskId=%@ 总=%d 连接中=%d 握手=%d 已连=%d 种子=%d 被choke=%d 未choke=%d uTP=%d 下行=%lldKB/s",
-                               tid, total, connecting, handshaking,
-                               total - connecting - handshaking, seeds, choked, unchoked, utp, downSum / 1024]);
+                               tid, stats.total, stats.connecting, stats.handshaking,
+                               stats.connected, stats.seeds, stats.choked, stats.unchoked, stats.utp, downSum / 1024]);
                     } catch (...) {
                         BTLog([NSString stringWithFormat:@"[BT] 连接健康 读取失败 taskId=%@", tid]);
                     }
@@ -300,6 +314,9 @@ static void bt_poll(void) {
                 if (st.errc) {
                     errText = [NSString stringWithUTF8String:st.errc.message().c_str()] ?: @"error";
                 }
+                BtPeerStats ps;
+                auto psIt = gPeerStats.find(taskId);
+                if (psIt != gPeerStats.end()) { ps = psIt->second; }
                 NSDictionary *dict = @{
                     @"name": name,
                     @"hasMetadata": @(st.has_metadata),
@@ -307,6 +324,11 @@ static void bt_poll(void) {
                     @"total": @((long long)st.total_wanted),
                     @"downloaded": @((long long)st.total_wanted_done),
                     @"peers": @(st.num_peers),
+                    @"connectedPeers": @(ps.connected),
+                    @"seedPeers": @(ps.seeds),
+                    @"unchokedPeers": @(ps.unchoked),
+                    @"connectingPeers": @(ps.connecting),
+                    @"handshakingPeers": @(ps.handshaking),
                     @"rate": @((long long)st.download_rate),
                     @"error": errText,
                     @"paused": @(handle.is_paused() || gUserPaused.count(taskId) > 0)
@@ -363,7 +385,8 @@ static void (^_onLog)(NSString *) = nil;
             // 实验配置（设置 → 磁力下载（BT）→ 实验设置；默认保持原组合）
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
             BOOL useUTP = [ud objectForKey:@"bt.exp.utp"] ? [ud boolForKey:@"bt.exp.utp"] : NO;
-            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 0;
+            // 默认：优先但不强制（1）；用户显式保存的值优先
+            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 1;
             BOOL useUPnP = [ud objectForKey:@"bt.exp.upnp"] ? [ud boolForKey:@"bt.exp.upnp"] : YES;
             BOOL useDHT = [ud objectForKey:@"bt.exp.dht"] ? [ud boolForKey:@"bt.exp.dht"] : YES;
             BOOL useLSD = [ud objectForKey:@"bt.exp.lsd"] ? [ud boolForKey:@"bt.exp.lsd"] : NO;
@@ -371,6 +394,10 @@ static void (^_onLog)(NSString *) = nil;
             int connSpeed = (int)[ud integerForKey:@"bt.exp.connectionSpeed"];
             if (connSpeed <= 0) { connSpeed = 50; }
             int maxPeers = (int)[ud integerForKey:@"bt.exp.maxPeers"];
+            int peerTimeout = (int)[ud integerForKey:@"bt.exp.peerConnectTimeout"];
+            if (peerTimeout <= 0) { peerTimeout = 15; }
+            int handshakeTimeout = (int)[ud integerForKey:@"bt.exp.handshakeTimeout"];
+            if (handshakeTimeout <= 0) { handshakeTimeout = 10; }
             int listenPort = randomPort ? (20000 + (int)(arc4random_uniform(20000))) : 6881;
             sp.set_str(lt::settings_pack::listen_interfaces, "0.0.0.0:" + std::to_string(listenPort));
             sp.set_bool(lt::settings_pack::enable_dht, useDHT);
@@ -394,14 +421,14 @@ static void (^_onLog)(NSString *) = nil;
             sp.set_int(lt::settings_pack::active_downloads, maxActive);
             sp.set_int(lt::settings_pack::active_seeds, maxActive);
             sp.set_int(lt::settings_pack::active_limit, std::max(4, maxActive * 2));
-            sp.set_int(lt::settings_pack::peer_connect_timeout, 15);
-            sp.set_int(lt::settings_pack::handshake_timeout, 10);
+            sp.set_int(lt::settings_pack::peer_connect_timeout, peerTimeout);
+            sp.set_int(lt::settings_pack::handshake_timeout, handshakeTimeout);
             BTLog([NSString stringWithFormat:@"[BT] 使用监听端口 %d 连接上限=%d 并发任务=%d 连接速率=%d",
                    listenPort, connLimit, maxActive, connSpeed]);
-            BTLog([NSString stringWithFormat:@"[BT] 实验配置：uTP=%@ 加密=%ld(0强制/1优先/2关闭) UPnP=%@ DHT=%@ LSD=%@ 随机端口=%@ 每任务peer上限=%d",
+            BTLog([NSString stringWithFormat:@"[BT] 实验配置：uTP=%@ 加密=%ld(0强制/1优先/2关闭) UPnP=%@ DHT=%@ LSD=%@ 随机端口=%@ 每任务peer上限=%d peer连接超时=%ds 握手超时=%ds",
                    useUTP ? @"开" : @"关", (long)encMode, useUPnP ? @"开" : @"关",
                    useDHT ? @"开" : @"关", useLSD ? @"开" : @"关",
-                   randomPort ? @"是" : @"否", maxPeers]);
+                   randomPort ? @"是" : @"否", maxPeers, peerTimeout, handshakeTimeout]);
             gSession = new lt::session(sp);
             BTLog(@"[BT] session 已创建");
             bt_schedule_next();
@@ -466,6 +493,7 @@ static void (^_onLog)(NSString *) = nil;
             gLastStatus.erase(tid);
             gLastStatusAt.erase(tid);
             gLastHealthAt.erase(tid);
+            gPeerStats.erase(tid);
             BTLog([NSString stringWithFormat:@"[BT] 移除任务 %@", taskId]);
         } catch (std::exception const &e) {
             BTLog([NSString stringWithFormat:@"[BT] remove 异常: %s", e.what()]);
@@ -864,7 +892,8 @@ static void (^_onLog)(NSString *) = nil;
         try {
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
             BOOL useUTP = [ud objectForKey:@"bt.exp.utp"] ? [ud boolForKey:@"bt.exp.utp"] : NO;
-            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 0;
+            // 默认：优先但不强制（1）；用户显式保存的值优先
+            NSInteger encMode = [ud objectForKey:@"bt.exp.encMode"] ? [ud integerForKey:@"bt.exp.encMode"] : 1;
             BOOL useUPnP = [ud objectForKey:@"bt.exp.upnp"] ? [ud boolForKey:@"bt.exp.upnp"] : YES;
             BOOL useDHT = [ud objectForKey:@"bt.exp.dht"] ? [ud boolForKey:@"bt.exp.dht"] : YES;
             BOOL useLSD = [ud objectForKey:@"bt.exp.lsd"] ? [ud boolForKey:@"bt.exp.lsd"] : NO;
@@ -874,6 +903,10 @@ static void (^_onLog)(NSString *) = nil;
             if (connLimit <= 0) { connLimit = 200; }
             int maxActive = (int)[ud integerForKey:@"bt.maxActive"];
             if (maxActive <= 0) { maxActive = 1; }
+            int peerTimeout = (int)[ud integerForKey:@"bt.exp.peerConnectTimeout"];
+            if (peerTimeout <= 0) { peerTimeout = 15; }
+            int handshakeTimeout = (int)[ud integerForKey:@"bt.exp.handshakeTimeout"];
+            if (handshakeTimeout <= 0) { handshakeTimeout = 10; }
             int encPolicy = encMode == 1 ? lt::settings_pack::pe_enabled
                            : (encMode == 2 ? lt::settings_pack::pe_disabled : lt::settings_pack::pe_forced);
             lt::settings_pack sp;
@@ -890,16 +923,20 @@ static void (^_onLog)(NSString *) = nil;
             sp.set_bool(lt::settings_pack::enable_natpmp, useUPnP);
             sp.set_bool(lt::settings_pack::enable_dht, useDHT);
             sp.set_bool(lt::settings_pack::enable_lsd, useLSD);
+            sp.set_int(lt::settings_pack::peer_connect_timeout, peerTimeout);
+            sp.set_int(lt::settings_pack::handshake_timeout, handshakeTimeout);
             gSession->apply_settings(sp);
             int maxPeers = (int)[ud integerForKey:@"bt.exp.maxPeers"];
-            if (maxPeers > 0) {
-                for (auto &pair : gHandles) {
-                    if (pair.second.is_valid()) { pair.second.set_max_connections(maxPeers); }
+            // maxPeers<=0（默认）：set_max_connections(-1) 恢复 libtorrent 默认（不限，受全局上限约束）
+            for (auto &pair : gHandles) {
+                if (pair.second.is_valid()) {
+                    pair.second.set_max_connections(maxPeers > 0 ? maxPeers : -1);
                 }
             }
-            BTLog([NSString stringWithFormat:@"[BT] 应用运行时设置：连接上限=%d 连接速率=%d 并发任务=%d uTP=%@ 加密=%ld UPnP=%@ DHT=%@ LSD=%@ 每任务peer上限=%d（监听端口改动需重启 App）",
+            BTLog([NSString stringWithFormat:@"[BT] 应用运行时设置：连接上限=%d 连接速率=%d 并发任务=%d uTP=%@ 加密=%ld UPnP=%@ DHT=%@ LSD=%@ 每任务peer上限=%d peer连接超时=%ds 握手超时=%ds（监听端口改动需重启 App）",
                    connLimit, connSpeed, maxActive, useUTP ? @"开" : @"关", (long)encMode,
-                   useUPnP ? @"开" : @"关", useDHT ? @"开" : @"关", useLSD ? @"开" : @"关", maxPeers]);
+                   useUPnP ? @"开" : @"关", useDHT ? @"开" : @"关", useLSD ? @"开" : @"关",
+                   maxPeers, peerTimeout, handshakeTimeout]);
         } catch (...) {}
     });
 }

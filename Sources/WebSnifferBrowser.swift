@@ -1149,6 +1149,7 @@ private enum BrowserSheet: Identifiable {
     case bookmarks
     case candidates
     case queue
+    case btTasks
     case headers
     case follow(FollowScout.Scout)
 
@@ -1158,6 +1159,7 @@ private enum BrowserSheet: Identifiable {
         case .bookmarks: return "bookmarks"
         case .candidates: return "candidates"
         case .queue: return "queue"
+        case .btTasks: return "btTasks"
         case .headers: return "headers"
         case .follow(let scout): return "follow-" + scout.pageURL.absoluteString
         }
@@ -1172,6 +1174,7 @@ struct WebSnifferBrowser: View {
     @StateObject private var model = BrowserModel()
     @StateObject private var bookmarks = BookmarkStore.shared
     @StateObject private var adBlocker = AdBlocker.shared
+    @StateObject private var btEngine = BtEngine.shared
 
     @State private var address = ""
     @State private var sheetRoute: BrowserSheet?
@@ -1793,6 +1796,10 @@ struct WebSnifferBrowser: View {
                     }
                 case .queue:
                     QueueOverviewSheet()
+                case .btTasks:
+                    NavigationStack {
+                        BtTaskListView(isSheetRoot: true)
+                    }
                 case .headers:
                     HeadersSettingsView()
                 case .follow(let scout):
@@ -1926,6 +1933,25 @@ struct WebSnifferBrowser: View {
                     Label("下载中 \(downloads.activeCount)", systemImage: "arrow.down.circle")
                 }
             }
+            if btEnabled {
+                Button {
+                    sheetRoute = .btTasks
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bolt.circle")
+                        if btTaskCount > 0 {
+                            Text("\(btTaskCount)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.red, in: Capsule())
+                                .offset(x: 7, y: -5)
+                        }
+                    }
+                }
+                .accessibilityLabel("磁力下载任务" + (btTaskCount > 0 ? "，\(btTaskCount) 个" : ""))
+            }
 
             Button {
                 sheetRoute = .candidates
@@ -1939,6 +1965,8 @@ struct WebSnifferBrowser: View {
         .padding(.vertical, 10)
         .background(Color(.secondarySystemBackground))
     }
+
+    private var btTaskCount: Int { btEngine.tasks.count }
 
     private var currentLink: String {
         let live = model.currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2041,7 +2069,7 @@ struct WebSnifferBrowser: View {
         }
         BtEngine.shared.ensureStarted()
         if let id = BtEngine.shared.add(magnet: magnet) {
-            showToast("已添加磁力任务，可在首页菜单 →「磁力下载…」查看")
+            showToast("已添加磁力任务，可在底部「磁力」入口查看")
             DiagnosticsLog.write("[浏览] 磁力已加入 BT 下载 taskId=" + String(id.prefix(8))
                                  + " magnet=" + String(magnet.prefix(80)))
         } else {

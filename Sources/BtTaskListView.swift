@@ -117,7 +117,7 @@ struct BtTaskListView: View {
         } header: {
             Text("任务（\(engine.tasks.count)）")
         } footer: {
-            Text("已暂停的任务点「继续」恢复；App 退到后台会自动暂停下载、回到前台自动继续（仅前台有效）；下载完成后会提示并可手动「转存到视频库」。")
+            Text("已暂停的任务点「继续」恢复；App 退到后台会自动暂停下载、回到前台自动继续（仅前台有效）；下载完成后会提示并可手动「转存到视频库」。\npeer 数可能因连接尝试短暂冲高后回落，速度主要看「已连 / 未choke / 种子」。")
         }
     }
 
@@ -326,6 +326,13 @@ struct BtTaskListView: View {
             parts.append(BtEngine.sizeText(task.downloaded) + " / " + BtEngine.sizeText(task.total))
         }
         parts.append("peer \(task.peers)")
+        if task.connectedPeers > 0 || task.seedPeers > 0 || task.unchokedPeers > 0
+            || task.connectingPeers > 0 || task.handshakingPeers > 0 {
+            parts.append("已连 \(task.connectedPeers) · 未choke \(task.unchokedPeers) · 种子 \(task.seedPeers)")
+            if task.connectingPeers > 0 {
+                parts.append("连接中 \(task.connectingPeers)")
+            }
+        }
         if task.rate > 0 {
             parts.append(BtEngine.sizeText(task.rate) + "/s")
         }

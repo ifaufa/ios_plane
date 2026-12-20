@@ -23,6 +23,11 @@ final class BtEngine: ObservableObject {
         var total: Int64 = 0
         var downloaded: Int64 = 0
         var peers: Int = 0
+        var connectedPeers: Int = 0
+        var seedPeers: Int = 0
+        var unchokedPeers: Int = 0
+        var connectingPeers: Int = 0
+        var handshakingPeers: Int = 0
         var rate: Int64 = 0
         var error: String = ""
         var files: [FileInfo] = []
@@ -444,6 +449,11 @@ final class BtEngine: ObservableObject {
         if let v = status["total"] as? NSNumber { tasks[idx].total = v.int64Value }
         if let v = status["downloaded"] as? NSNumber { tasks[idx].downloaded = v.int64Value }
         if let v = status["peers"] as? Int { tasks[idx].peers = v }
+        if let v = status["connectedPeers"] as? Int { tasks[idx].connectedPeers = v }
+        if let v = status["seedPeers"] as? Int { tasks[idx].seedPeers = v }
+        if let v = status["unchokedPeers"] as? Int { tasks[idx].unchokedPeers = v }
+        if let v = status["connectingPeers"] as? Int { tasks[idx].connectingPeers = v }
+        if let v = status["handshakingPeers"] as? Int { tasks[idx].handshakingPeers = v }
         if let v = status["rate"] as? NSNumber { tasks[idx].rate = v.int64Value }
         // 暂停状态：用户点击后 1.5 秒内忽略旧快照，避免按钮闪变
         if let v = status["paused"] as? Bool {
