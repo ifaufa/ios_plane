@@ -415,6 +415,15 @@ final class VideoLibrary: ObservableObject {
                !isFolderReferenced(name, excluding: item.id) {
                 try? fm.removeItem(at: Self.assetsDir.appendingPathComponent(name, isDirectory: true))
             }
+            // 同步清理该视频专属字幕目录（新位置与旧隐藏位置）
+            let subtitleDir = Self.assetsDir
+                .appendingPathComponent("Subtitles", isDirectory: true)
+                .appendingPathComponent(item.id.uuidString, isDirectory: true)
+            try? fm.removeItem(at: subtitleDir)
+            let legacySubtitleDir = Self.assetsDir
+                .appendingPathComponent(".subtitles", isDirectory: true)
+                .appendingPathComponent(item.id.uuidString, isDirectory: true)
+            try? fm.removeItem(at: legacySubtitleDir)
         }
         items.removeAll { ids.contains($0.id) }
         save()

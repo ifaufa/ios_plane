@@ -62,12 +62,41 @@ final class SubtitleCenter: ObservableObject {
     }
 
     /// 每视频独立的字幕目录（与视频形态无关，避免共用 Assets/subtitles 互相覆盖）
+    /// 注意：仅计算路径，不创建目录（防止播放/扫描/字幕管理读取时生成大量空目录）
     static func subtitleDirectory(for video: VideoItem) -> URL {
-        let dir = VideoLibrary.assetsDir
+        VideoLibrary.assetsDir
             .appendingPathComponent("Subtitles", isDirectory: true)
             .appendingPathComponent(video.id.uuidString, isDirectory: true)
+    }
+
+    /// 仅在真正写入字幕文件前调用
+    @discardableResult
+    static func createSubtitleDirectory(for video: VideoItem) -> URL {
+        let dir = subtitleDirectory(for: video)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// 清理 Assets/Subtitles 下的空目录（启动时调用；只删除空目录，不碰任何字幕文件）
+    static func cleanupEmptySubtitleDirectories() {
+        let fm = FileManager.default
+        let root = VideoLibrary.assetsDir.appendingPathComponent("Subtitles", isDirectory: true)
+        guard let dirs = try? fm.contentsOfDirectory(at: root,
+                                                     includingPropertiesForKeys: [.isDirectoryKey],
+                                                     options: []) else { return }
+        var removed = 0
+        for dir in dirs {
+            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            guard isDir else { continue }
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            let meaningful = items.filter { $0.lastPathComponent != ".DS_Store" }
+            if meaningful.isEmpty, (try? fm.removeItem(at: dir)) != nil {
+                removed += 1
+            }
+        }
+        if removed > 0 {
+            DiagnosticsLog.write("[字幕] 清理空字幕目录 \(removed) 个")
+        }
     }
 
     /// 旧位置（分片目录内 subtitles/ 或 Assets/subtitles）里复制到新目录，旧文件保留
@@ -92,8 +121,12 @@ final class SubtitleCenter: ObservableObject {
             for file in files where SubtitleParser.supportedExtensions.contains(file.pathExtension.lowercased()) {
                 let destination = target.appendingPathComponent(file.lastPathComponent)
                 guard !fm.fileExists(atPath: destination.path) else { continue }
-                if (try? fm.copyItem(at: file, to: destination)) != nil {
-                    DiagnosticsLog.write("[字幕] 迁移 " + file.lastPathComponent + " → .subtitles/" + video.id.uuidString)
+                do {
+                    try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                    try fm.copyItem(at: file, to: destination)
+                    DiagnosticsLog.write("[字幕] 迁移 " + file.lastPathComponent + " → Subtitles/" + video.id.uuidString)
+                } catch {
+                    continue
                 }
             }
         }
@@ -150,8 +183,7 @@ final class SubtitleCenter: ObservableObject {
     @discardableResult
     func writeTranslatedTrack(named name: String, vtt: String) -> Bool {
         guard let video = currentVideo else { return false }
-        let dir = Self.subtitleDirectory(for: video)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = Self.createSubtitleDirectory(for: video)
         let url = dir.appendingPathComponent(name)
         do {
             try vtt.write(to: url, atomically: true, encoding: .utf8)
@@ -441,8 +473,7 @@ final class SubtitleCenter: ObservableObject {
               let video = SegmentEditStore.shared.library?.items.first(where: { $0.id == videoID }) else {
             return false
         }
-        let dir = Self.subtitleDirectory(for: video)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = Self.createSubtitleDirectory(for: video)
         let destination = dir.appendingPathComponent(url.lastPathComponent)
         try? FileManager.default.removeItem(at: destination)
         do {

@@ -518,6 +518,8 @@ final class SubtitleGenStore: ObservableObject {
             text += Self.timeText(cue.start) + " --> " + Self.timeText(cue.end) + "\n"
             text += cue.text + "\n\n"
         }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
         try? text.write(to: url, atomically: true, encoding: .utf8)
         lastFlushCount = cues.count
         SubtitleCenter.shared.refresh()

@@ -59,7 +59,14 @@ struct SubtitleManagerView: View {
                             titleVisibility: .visible,
                             presenting: pendingDelete) { target in
             Button("删除", role: .destructive) {
-                try? FileManager.default.removeItem(at: target.url)
+                let fm = FileManager.default
+                let dir = target.url.deletingLastPathComponent()
+                try? fm.removeItem(at: target.url)
+                // 删除最后一个字幕后若目录为空，顺手移除空目录
+                if let rest = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    let meaningful = rest.filter { $0.lastPathComponent != ".DS_Store" }
+                    if meaningful.isEmpty { try? fm.removeItem(at: dir) }
+                }
                 pendingDelete = nil
                 refreshToken += 1
                 DiagnosticsLog.write("[字幕] 手动删除 " + target.url.lastPathComponent)
