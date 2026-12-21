@@ -218,9 +218,9 @@ final class BtPlaybackCoordinator: ObservableObject {
                 lastReassertAt = now
                 if hard {
                     lastHardReassertAt = now
-                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重建关键片请求 阶段=\(phase) 文件=\(file.path) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
+                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重建关键片请求 阶段=\(phase) 文件序号=\(fileIndex) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
                 } else if debugPriority {
-                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重申关键片 阶段=\(phase) 文件=\(file.path) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
+                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重申关键片 阶段=\(phase) 文件序号=\(fileIndex) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
                 }
             }
             if frac - lastFrac >= 0.01 || lastFrac < 0 {
