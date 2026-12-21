@@ -62,8 +62,10 @@ final class BtScheduler {
     static let shared = BtScheduler()
     private let lock = NSLock()
     private var lastWindow: [String: (fileIndex: Int, center: Int64)] = [:]
+    // 流 owner：当前位置起 ahead 范围；当前片 0ms，后续缺失片按 800ms 递增封顶 5000ms
     private let ahead: Int64 = 16 * 1024 * 1024
-    private let behind: Int64 = 2 * 1024 * 1024
+    private let deadlineStepMs: Int32 = 800
+    private let maxDeadlineMs: Int32 = 5000
     private let seekJump: Int64 = 4 * 1024 * 1024
 
     private var debugEnabled: Bool {
@@ -72,13 +74,12 @@ final class BtScheduler {
 
     private init() {}
 
-    /// 更新某条流连接的播放窗口（当前位置前 2MB ~ 后 16MB）
+    /// 更新某条流连接的播放窗口（当前位置起 16MB ahead，按缺失片分层 deadline）
     func updateStream(taskId: String, owner: String, fileIndex: Int, center: Int64) {
         let c = max(0, center)
-        let start = max(0, c - behind)
-        let length = (c - start) + ahead
         BtBridge.setPriorityRange(taskId, owner: owner, fileIndex: Int32(fileIndex),
-                                  offset: start, length: length, deadlineMs: 0)
+                                  offset: c, length: ahead, deadlineMs: 0,
+                                  deadlineStepMs: deadlineStepMs, maxDeadlineMs: maxDeadlineMs)
         lock.lock()
         let prev = lastWindow[owner]
         lastWindow[owner] = (fileIndex, c)
@@ -87,13 +88,18 @@ final class BtScheduler {
         let ownerShort = Self.shortOwner(owner)
         if let prev {
             if prev.fileIndex != fileIndex {
-                DiagnosticsLog.write("[BT流] 调度窗口切换文件 owner=\(ownerShort) 文件=\(prev.fileIndex)→\(fileIndex) 位置=\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
+                DiagnosticsLog.write("[BT流] 调度窗口切换文件 owner=\(ownerShort) 文件=\(prev.fileIndex)→\(fileIndex) 位置=\(c) 窗口=\(c)~\(c + ahead) task=\(taskShort)")
             } else if abs(prev.center - c) >= seekJump || debugEnabled {
-                DiagnosticsLog.write("[BT流] 调度窗口更新 owner=\(ownerShort) 位置=\(prev.center)→\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
+                DiagnosticsLog.write("[BT流] 调度窗口更新 owner=\(ownerShort) 位置=\(prev.center)→\(c) 窗口=\(c)~\(c + ahead) task=\(taskShort)")
             }
         } else {
-            DiagnosticsLog.write("[BT流] 调度窗口初始化 owner=\(ownerShort) 文件=\(fileIndex) 位置=\(c) 窗口=\(start)~\(start + length) task=\(taskShort)")
+            DiagnosticsLog.write("[BT流] 调度窗口初始化 owner=\(ownerShort) 文件=\(fileIndex) 位置=\(c) 窗口=\(c)~\(c + ahead) task=\(taskShort)")
         }
+    }
+
+    /// 等待中的当前首片卡住时重申（hard=true 时清空并按分层重建）
+    func reassert(taskId: String, owner: String, hard: Bool) {
+        BtBridge.reassertPriorityRange(taskId, owner: owner, hard: hard)
     }
 
     /// 释放单条流 owner（客户端断开/seek 取消/完成）
@@ -325,55 +331,76 @@ final class BtStreamServer {
             }
             guard want > 0 else { break }
 
-            if let owner {
-                BtScheduler.shared.updateStream(taskId: taskId, owner: owner,
-                                                fileIndex: fileIndex, center: cursor)
-            }
-            let waitStart = Date()
-            let deadline = waitStart.addingTimeInterval(120)
-            var lastPriorityAt = waitStart
-            var ready = false
-            var lastLogAt: Date?
             let pieceNo = pieceLength > 0 ? (file.offset + cursor) / pieceLength : -1
-            while !cancelled.get() {
-                if BtBridge.rangeReady(taskId, fileIndex: Int32(fileIndex), offset: cursor, length: want) {
-                    ready = true
-                    break
-                }
-                // 等待期间保持本连接 owner 有效（防止被其它 owner 淘汰/清理后无人补回）
-                if let owner, Date().timeIntervalSince(lastPriorityAt) >= 2.0 {
+            var ready = BtBridge.rangeReady(taskId, fileIndex: Int32(fileIndex), offset: cursor, length: want)
+            if !ready {
+                // 仅真正阻塞的流才注册/更新调度 owner；已就绪的预读连接不占优先级
+                if let owner {
                     BtScheduler.shared.updateStream(taskId: taskId, owner: owner,
                                                     fileIndex: fileIndex, center: cursor)
-                    lastPriorityAt = Date()
+                }
+                let waitStart = Date()
+                let deadline = waitStart.addingTimeInterval(120)
+                var lastPriorityAt = waitStart
+                var lastReassertAt = waitStart
+                var lastHardReassertAt = waitStart
+                var lastLogAt: Date?
+                let debugPriority = UserDefaults.standard.bool(forKey: "bt.debug.priorityLog")
+                while !cancelled.get() {
+                    if BtBridge.rangeReady(taskId, fileIndex: Int32(fileIndex), offset: cursor, length: want) {
+                        ready = true
+                        break
+                    }
+                    let now = Date()
+                    let waited = now.timeIntervalSince(waitStart)
+                    if let owner {
+                        // 等待期间保持本连接 owner 有效（防止被其它 owner 淘汰/清理后无人补回）
+                        if now.timeIntervalSince(lastPriorityAt) >= 2.0 {
+                            BtScheduler.shared.updateStream(taskId: taskId, owner: owner,
+                                                            fileIndex: fileIndex, center: cursor)
+                            lastPriorityAt = now
+                        }
+                        // 当前阻塞片长时间不完成：2s 重申首片；5s 清空该任务 deadline 并按分层重建（触发 cancel_non_critical 重新请求）
+                        if waited >= 2.0, now.timeIntervalSince(lastReassertAt) >= 2.0 {
+                            let hard = waited >= 5.0 && now.timeIntervalSince(lastHardReassertAt) >= 5.0
+                            BtScheduler.shared.reassert(taskId: taskId, owner: owner, hard: hard)
+                            lastReassertAt = now
+                            if hard {
+                                lastHardReassertAt = now
+                                DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", waited))s，重建关键片请求 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) task=\(taskShort)")
+                            } else if debugPriority {
+                                DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", waited))s，重申关键片 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) task=\(taskShort)")
+                            }
+                        }
+                    }
+                    if waited > 1.0, lastLogAt == nil {
+                        lastLogAt = now
+                        DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
+                    } else if let lastAt = lastLogAt, now.timeIntervalSince(lastAt) >= 5.0 {
+                        lastLogAt = now
+                        DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
+                    }
+                    if waited > 4.0, !notifiedStall {
+                        notifiedStall = true
+                        Task { @MainActor in
+                            PlaybackStore.shared.notifyTransient("源较慢，正在等待数据…")
+                        }
+                    }
+                    if now > deadline { break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                guard ready else {
+                    if !cancelled.get() {
+                        DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor) piece=\(pieceNo)")
+                    } else {
+                        DiagnosticsLog.write("[BT流] 客户端断开（seek/关闭），停止旧连接 file=\(fileIndex) off=\(cursor)")
+                    }
+                    connection.cancel()
+                    return
                 }
                 let waited = Date().timeIntervalSince(waitStart)
-                if waited > 1.0, lastLogAt == nil {
-                    lastLogAt = Date()
-                    DiagnosticsLog.write("[BT流] 等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.1f", waited))s task=\(taskShort)")
-                } else if let lastAt = lastLogAt, Date().timeIntervalSince(lastAt) >= 5.0 {
-                    lastLogAt = Date()
-                    DiagnosticsLog.write("[BT流] 仍在等待数据 文件=\(fileIndex) off=\(cursor) piece=\(pieceNo) 已等 \(String(format: "%.0f", waited))s task=\(taskShort)")
-                }
-                if waited > 4.0, !notifiedStall {
-                    notifiedStall = true
-                    Task { @MainActor in
-                        PlaybackStore.shared.notifyTransient("源较慢，正在等待数据…")
-                    }
-                }
-                if Date() > deadline { break }
-                Thread.sleep(forTimeInterval: 0.1)
+                if waited > 0.3 { totalWait += waited }
             }
-            guard ready else {
-                if !cancelled.get() {
-                    DiagnosticsLog.write("[BT流] 等待分片超时，断开连接 file=\(fileIndex) off=\(cursor) piece=\(pieceNo)")
-                } else {
-                    DiagnosticsLog.write("[BT流] 客户端断开（seek/关闭），停止旧连接 file=\(fileIndex) off=\(cursor)")
-                }
-                connection.cancel()
-                return
-            }
-            let waited = Date().timeIntervalSince(waitStart)
-            if waited > 0.3 { totalWait += waited }
             var data = Data()
             do {
                 try fh.seek(toOffset: UInt64(cursor))

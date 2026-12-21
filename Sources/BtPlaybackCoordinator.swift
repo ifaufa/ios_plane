@@ -141,7 +141,8 @@ final class BtPlaybackCoordinator: ObservableObject {
                                  lastPosition: nil)
             DiagnosticsLog.write("[BT流] 开始播放 URL=\(url.absoluteString) 端口=\(port) 文件=\(file.path)")
             BtEngine.shared.markPlayed(taskId: taskId)
-            BtScheduler.shared.clear(taskId: taskId)
+            // 不再在起播瞬间清空整任务优先级：AVPlayer 会立即发 GET 注册 stream owner，
+            // 起播时 clear 会把刚注册的优先级清掉并造成 owner 抖动；旧流/准备任务均由各自 defer 释放。
             PlaybackStore.shared.open(video: item, url: url)
             PlaybackStore.shared.enterFullscreen()
         } catch {
@@ -186,17 +187,41 @@ final class BtPlaybackCoordinator: ObservableObject {
         let deadline = Date().addingTimeInterval(timeout)
         var lastFrac = -1.0
         var lastRegister = Date.distantPast
+        var lastObservedReady: Int64 = -1
+        var lastProgressAt = Date()
+        var lastReassertAt = Date()
+        var lastHardReassertAt = Date()
+        let debugPriority = UserDefaults.standard.bool(forKey: "bt.debug.priorityLog")
         while !Task.isCancelled {
+            let now = Date()
             let ready = BtBridge.readyBytes(inRange: taskId, fileIndex: Int32(fileIndex),
                                             offset: start, length: len)
             let frac = min(1.0, max(0.0, Double(ready) / Double(len)))
             if frac >= 1.0 { return true }
-            let now = Date()
-            // 注册/刷新该 owner 的优先级窗口；等待期间每秒补一次，防止 handle 尚未就绪或 owner 被淘汰
+            if ready > lastObservedReady {
+                lastObservedReady = ready
+                lastProgressAt = now
+            }
+            // 注册/刷新该 owner 的优先级窗口（分层：首片 0ms，后续每缺失片 +800ms，封顶 5000ms）
             if now.timeIntervalSince(lastRegister) >= 1.0 {
                 BtBridge.setPriorityRange(taskId, owner: owner, fileIndex: Int32(fileIndex),
-                                          offset: start, length: len, deadlineMs: 0)
+                                          offset: start, length: len, deadlineMs: 0,
+                                          deadlineStepMs: 800, maxDeadlineMs: 5000)
                 lastRegister = now
+            }
+            // 长时间没有字节进展：2s 重申首片，5s 清空重建关键请求（触发重新向可用 peer 请求）
+            if now.timeIntervalSince(lastProgressAt) >= 2.0,
+               now.timeIntervalSince(lastReassertAt) >= 2.0 {
+                let hard = now.timeIntervalSince(lastProgressAt) >= 5.0
+                    && now.timeIntervalSince(lastHardReassertAt) >= 5.0
+                BtBridge.reassertPriorityRange(taskId, owner: owner, hard: hard)
+                lastReassertAt = now
+                if hard {
+                    lastHardReassertAt = now
+                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重建关键片请求 阶段=\(phase) 文件=\(file.path) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
+                } else if debugPriority {
+                    DiagnosticsLog.write("[BT流] 关键片等待\(String(format: "%.0f", now.timeIntervalSince(lastProgressAt)))s，重申关键片 阶段=\(phase) 文件=\(file.path) 已缓冲=\(Self.mbText(ready))/\(Self.mbText(len))")
+                }
             }
             if frac - lastFrac >= 0.01 || lastFrac < 0 {
                 lastFrac = frac

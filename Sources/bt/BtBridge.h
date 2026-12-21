@@ -27,13 +27,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// 把某文件内 [offset, offset+length) 标记为最高优先级（播放窗口，兼容旧调用）
 + (void)prioritizeRange:(NSString *)taskId fileIndex:(int)fileIndex offset:(int64_t)offset length:(int64_t)length;
 /// 多 owner 优先级：同一任务可同时保留元数据准备/多条播放流/探测等窗口，合并计算 piece deadline。
-/// deadlineMs：0=最紧急，2000=前向缓冲，5000=低优先。
+/// deadlineMs 为当前首片 deadline；stepMs 为后续缺失片按顺序递增的步长；maxDeadlineMs 为封顶。
 + (void)setPriorityRange:(NSString *)taskId
                    owner:(NSString *)owner
                fileIndex:(int)fileIndex
                   offset:(int64_t)offset
                   length:(int64_t)length
-              deadlineMs:(int)deadlineMs;
+              deadlineMs:(int)deadlineMs
+           deadlineStepMs:(int)deadlineStepMs
+            maxDeadlineMs:(int)maxDeadlineMs;
+/// 当前阻塞片重申/重建（hard=NO 仅 reset+set 首片；hard=YES 清空任务 deadline 后按分层重建，触发 cancel_non_critical 重试）
++ (void)reassertPriorityRange:(NSString *)taskId owner:(NSString *)owner hard:(BOOL)hard;
 /// 移除某个 owner 的优先级窗口（只重算并清理不再被任何 owner 覆盖的 piece）
 + (void)removePriorityRange:(NSString *)taskId owner:(NSString *)owner;
 /// 清除某任务的全部 owner 优先级与 piece deadline
