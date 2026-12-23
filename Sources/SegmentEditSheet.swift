@@ -605,16 +605,14 @@ private struct ExportPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var subtitleHint: String {
-        let fm = FileManager.default
+        var clipsWithSubtitle = 0
         for clip in editor.clips {
-            let dir = VideoLibrary.assetsDir
-                .appendingPathComponent((clip.fileName as NSString).deletingLastPathComponent)
-            for folder in [dir, dir.appendingPathComponent("subtitles", isDirectory: true)] {
-                if let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
-                   files.contains(where: { SubtitleParser.supportedExtensions.contains($0.pathExtension.lowercased()) }) {
-                    return "检测到字幕，将合并导出为 merged.srt"
-                }
-            }
+            guard let resolved = editor.resolveSubtitle(for: clip),
+                  SegmentEditStore.hasSubtitleContent(in: clip, cues: resolved.cues) else { continue }
+            clipsWithSubtitle += 1
+        }
+        if clipsWithSubtitle > 0 {
+            return "检测到字幕（\(clipsWithSubtitle) 段），将合并导出为 merged.srt"
         }
         return "未检测到字幕文件，产物不含字幕"
     }

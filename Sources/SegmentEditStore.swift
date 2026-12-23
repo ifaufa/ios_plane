@@ -435,6 +435,25 @@ final class SegmentEditStore: ObservableObject {
         Task { await performExport() }
     }
 
+    // MARK: - 字幕解析（预览与导出共用）
+
+    /// 解析片段源视频的主字幕：规范目录优先，旧路径兼容回退，不写盘
+    func resolveSubtitle(for clip: Clip) -> SubtitleCenter.ResolvedSubtitle? {
+        if let source = library?.items.first(where: { $0.id == clip.sourceID }) {
+            return SubtitleCenter.resolveSubtitle(for: source)
+        }
+        return SubtitleCenter.resolveSubtitle(forPlaylistRelativePath: clip.fileName)
+    }
+
+    /// 字幕是否与片段区间有有效重叠（与导出合并的判定保持一致）
+    static func hasSubtitleContent(in clip: Clip, cues: [SubtitleCue]) -> Bool {
+        cues.contains { cue in
+            let start = max(cue.start, clip.start) - clip.start
+            let end = min(cue.end, clip.end) - clip.start
+            return end - start > 0.05
+        }
+    }
+
     private func performExport() async {
         let plan = pendingExportClips
         pendingExportClips = []
@@ -486,7 +505,7 @@ final class SegmentEditStore: ObservableObject {
                                  createdAt: Date(),
                                  lastPosition: nil,
                                  segmentDirName: result.dirName)
-            exportSubtitles(for: plan, into: dir)
+            exportSubtitles(for: plan, to: item)
             library?.add(item)
             clips.removeAll()
             notice = "已生成：" + title + "（" + Self.timeText(result.duration) + "）"
@@ -498,16 +517,18 @@ final class SegmentEditStore: ObservableObject {
 
     // MARK: - 字幕随剪辑片导出（C3）
 
-    private func exportSubtitles(for plan: [Clip], into dir: URL) {
+    private func exportSubtitles(for plan: [Clip], to item: VideoItem) {
         var lines: [(start: Double, end: Double, text: String)] = []
         var cursor = 0.0
         for clip in plan {
             defer { cursor += clip.duration }
-            let sourceDir = VideoLibrary.assetsDir
-                .appendingPathComponent((clip.fileName as NSString).deletingLastPathComponent)
-            guard let file = firstSubtitleFile(in: sourceDir),
-                  let cues = SubtitleParser.parse(url: file) else { continue }
-            for cue in cues {
+            guard let resolved = resolveSubtitle(for: clip) else {
+                DiagnosticsLog.write("[剪辑] 片段无可用字幕 源=" + clip.sourceTitle)
+                continue
+            }
+            DiagnosticsLog.write("[剪辑] 字幕源 源=" + clip.sourceTitle
+                                 + " 文件=" + resolved.url.lastPathComponent)
+            for cue in resolved.cues {
                 let start = max(cue.start, clip.start) - clip.start
                 let end = min(cue.end, clip.end) - clip.start
                 guard end - start > 0.05 else { continue }
@@ -521,23 +542,16 @@ final class SegmentEditStore: ObservableObject {
         for (index, line) in lines.enumerated() {
             srt += "\(index + 1)\n\(Self.srtTime(line.start)) --> \(Self.srtTime(line.end))\n\(line.text)\n\n"
         }
-        let subsDir = dir.appendingPathComponent("subtitles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: subsDir, withIntermediateDirectories: true)
-        try? srt.write(to: subsDir.appendingPathComponent("merged.srt"),
-                       atomically: true, encoding: .utf8)
-        DiagnosticsLog.write("[剪辑] 字幕随片导出 " + String(lines.count) + " 条")
-    }
-
-    private func firstSubtitleFile(in dir: URL) -> URL? {
-        let fm = FileManager.default
-        for folder in [dir, dir.appendingPathComponent("subtitles", isDirectory: true)] {
-            guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
-            let hit = files
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .first { SubtitleParser.supportedExtensions.contains($0.pathExtension.lowercased()) }
-            if let hit { return hit }
+        // 直接写入新条目的规范字幕目录，播放器与字幕管理页无需依赖迁移即可看到
+        let subsDir = SubtitleCenter.createSubtitleDirectory(for: item)
+        let dest = subsDir.appendingPathComponent("merged.srt")
+        do {
+            try srt.write(to: dest, atomically: true, encoding: .utf8)
+            DiagnosticsLog.write("[剪辑] 字幕随片导出 " + String(lines.count) + " 条 → "
+                                 + "Subtitles/" + item.id.uuidString + "/merged.srt")
+        } catch {
+            DiagnosticsLog.write("[剪辑] 字幕写出失败：" + error.localizedDescription)
         }
-        return nil
     }
 
     private static func srtTime(_ seconds: Double) -> String {

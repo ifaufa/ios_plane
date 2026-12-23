@@ -99,24 +99,29 @@ final class SubtitleCenter: ObservableObject {
         }
     }
 
-    /// 旧位置（分片目录内 subtitles/ 或 Assets/subtitles）里复制到新目录，旧文件保留
-    static func migrateLegacySubtitles(for video: VideoItem) {
-        let fm = FileManager.default
-        let target = subtitleDirectory(for: video)
-        var legacy: [URL] = []
+    /// 旧位置（只读兼容 + 迁移兜底）；规范位置始终是 subtitleDirectory(for:)
+    static func legacySubtitleDirectories(for video: VideoItem) -> [URL] {
         let assets = VideoLibrary.assetsDir
-        if video.fileName.lowercased().hasSuffix(".m3u8") {
-            let dir = assets.appendingPathComponent((video.fileName as NSString).deletingLastPathComponent)
+        var legacy: [URL] = []
+        if let dir = segmentedMediaDirectory(for: video) {
             legacy.append(dir.appendingPathComponent("subtitles", isDirectory: true))
-        } else if let dir = video.segmentDirName, !dir.isEmpty {
-            let seg = assets.appendingPathComponent(dir, isDirectory: true)
-            legacy.append(seg.appendingPathComponent("subtitles", isDirectory: true))
         }
+        // 中间版本：隐藏目录 + 视频 ID（仅该视频）
+        legacy.append(assets
+            .appendingPathComponent(".subtitles", isDirectory: true)
+            .appendingPathComponent(video.id.uuidString, isDirectory: true))
         // 旧的"所有 MP4 共用"目录
         legacy.append(assets.appendingPathComponent("subtitles", isDirectory: true))
         // 旧的隐藏目录（点开头，文件 App 不可见）
         legacy.append(assets.appendingPathComponent(".subtitles", isDirectory: true))
-        for dir in legacy where dir.path != target.path {
+        return dedupDirectories(legacy)
+    }
+
+    /// 旧位置（分片目录内 subtitles/ 或 Assets/subtitles）里复制到新目录，旧文件保留
+    static func migrateLegacySubtitles(for video: VideoItem) {
+        let fm = FileManager.default
+        let target = subtitleDirectory(for: video)
+        for dir in legacySubtitleDirectories(for: video) where dir.path != target.path {
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             for file in files where SubtitleParser.supportedExtensions.contains(file.pathExtension.lowercased()) {
                 let destination = target.appendingPathComponent(file.lastPathComponent)
@@ -131,6 +136,104 @@ final class SubtitleCenter: ObservableObject {
             }
         }
     }
+
+    // MARK: - 字幕文件解析（剪辑预览 / 导出等读取方统一入口）
+
+    struct ResolvedSubtitle {
+        let url: URL
+        let cues: [SubtitleCue]
+    }
+
+    /// 分片类视频的工作目录；纯 MP4（无分片）返回 nil，避免扫描整个 Assets
+    private static func segmentedMediaDirectory(for video: VideoItem) -> URL? {
+        let assets = VideoLibrary.assetsDir
+        if video.fileName.lowercased().hasSuffix(".m3u8") {
+            return assets.appendingPathComponent((video.fileName as NSString).deletingLastPathComponent)
+        }
+        if let dir = video.segmentDirName, !dir.isEmpty {
+            return assets.appendingPathComponent(dir, isDirectory: true)
+        }
+        return nil
+    }
+
+    private static func dedupDirectories(_ dirs: [URL]) -> [URL] {
+        var seen = Set<String>()
+        return dirs.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    /// 读取该视频的主字幕：规范目录优先，旧路径兼容回退；优先用户上次选中的主轨。
+    /// 只读，不创建目录。
+    static func resolveSubtitle(for video: VideoItem) -> ResolvedSubtitle? {
+        let dirs = subtitleLookupDirectories(for: video)
+        return resolveSubtitle(in: dirs, preferredFileName: preferredSubtitleFileName(for: video.id))
+    }
+
+    /// 清单条目已找不到对应 VideoItem 时的兜底：仅按分片相对路径查旧位置
+    static func resolveSubtitle(forPlaylistRelativePath rel: String) -> ResolvedSubtitle? {
+        let folder = (rel as NSString).deletingLastPathComponent
+        guard !folder.isEmpty else { return nil }
+        let dir = VideoLibrary.assetsDir.appendingPathComponent(folder, isDirectory: true)
+        let dirs = dedupDirectories([dir, dir.appendingPathComponent("subtitles", isDirectory: true)])
+        return resolveSubtitle(in: dirs, preferredFileName: nil)
+    }
+
+    private static func subtitleLookupDirectories(for video: VideoItem) -> [URL] {
+        var dirs: [URL] = []
+        let canonical = subtitleDirectory(for: video)
+        dirs.append(canonical)
+        dirs.append(canonical.appendingPathComponent("subtitles", isDirectory: true))
+        if let media = segmentedMediaDirectory(for: video) {
+            dirs.append(media)
+            dirs.append(media.appendingPathComponent("subtitles", isDirectory: true))
+        }
+        // 仅旧位置里"属于该视频"的隐藏目录（不含所有 MP4 共用的 Assets/subtitles，避免误取其他视频字幕）
+        dirs.append(VideoLibrary.assetsDir
+            .appendingPathComponent(".subtitles", isDirectory: true)
+            .appendingPathComponent(video.id.uuidString, isDirectory: true))
+        return dedupDirectories(dirs)
+    }
+
+    private static func preferredSubtitleFileName(for videoID: UUID) -> String? {
+        guard let saved = UserDefaults.standard.string(forKey: "subtitle.sel.\(videoID.uuidString)"),
+              saved != offSentinel else { return nil }
+        return saved
+    }
+
+    private static func resolveSubtitle(in directories: [URL], preferredFileName: String?) -> ResolvedSubtitle? {
+        let fm = FileManager.default
+        let supported = SubtitleParser.supportedExtensions
+        var visited = Set<String>()
+
+        func load(_ url: URL) -> ResolvedSubtitle? {
+            guard supported.contains(url.pathExtension.lowercased()) else { return nil }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+            guard visited.insert(url.standardizedFileURL.path).inserted else { return nil }
+            guard let cues = SubtitleParser.parse(url: url), !cues.isEmpty else { return nil }
+            return ResolvedSubtitle(url: url, cues: cues)
+        }
+
+        // 1. 优先用户选中的主字幕（保存值可能是 "x.srt" 或 "subtitles/x.srt"）
+        if let preferred = preferredFileName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+            let base = (preferred as NSString).lastPathComponent
+            for dir in directories {
+                for candidate in [dir.appendingPathComponent(preferred),
+                                  dir.appendingPathComponent(base)] {
+                    if let hit = load(candidate) { return hit }
+                }
+            }
+        }
+
+        // 2. 按目录优先级、文件名排序取第一条可解析且非空的字幕
+        for dir in directories {
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if let hit = load(file) { return hit }
+            }
+        }
+        return nil
+    }
+
     /// 打开视频时准备字幕（自动匹配同名/目录内文件）
     private static let offSentinel = "__off__"
 
