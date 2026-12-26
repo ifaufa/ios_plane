@@ -1729,6 +1729,7 @@ struct WebSnifferBrowser: View {
                     $0.url.absoluteString.lowercased().contains(".m3u8")
                 }) else { return }
                 FollowStore.shared.setMedia(id: id, episode: episode, url: candidate.url.absoluteString)
+                FollowWindowManager.shared.reconcile(itemID: id, reason: "浏览器回填直链")
             }
             .confirmationDialog("选择要屏蔽的层级",
                                 isPresented: $showOverlayChainDialog,

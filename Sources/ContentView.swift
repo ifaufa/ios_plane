@@ -487,14 +487,23 @@ struct ContentView: View {
                 playback.onProgress = { id, seconds in
                     library.updateProgress(id: id, seconds: seconds)
                 }
+                playback.onEpisodeCompleted = { video in
+                    FollowWindowManager.shared.handleEpisodeWatched(videoID: video.id)
+                }
+                playback.onPlaybackStoppedOrSwitched = {
+                    FollowWindowManager.shared.processPendingDeletions()
+                }
                 playback.nextEpisodeProvider = { item in
                     library.nextEpisode(after: item)
                 }
                 playback.openEpisodeHandler = { item in
                     openPlayer(item)
                 }
+                FollowWindowManager.shared.library = library
             }
             .task {
+                FollowWindowManager.shared.library = library
+                FollowWindowManager.shared.startupReconcile()
                 library.cleanStaleMergeFiles()
                 library.cleanIncompleteMP4s()
                 CompletionFeedback.requestAuthorizationIfNeeded()
@@ -1523,6 +1532,7 @@ struct EngineSettingsView: View {
     @AppStorage(FeatureFlags.convertKey) private var allowConvertMP4 = true
     @AppStorage(FeatureFlags.followKey) private var featureFollow = true
     @AppStorage(FeatureFlags.followAutoDownloadKey) private var featureFollowAutoDownload = false
+    @AppStorage(FeatureFlags.followKeepUnwatchedKey) private var followKeepUnwatched = 0
     @AppStorage(FollowScheduler.fallbackCountKey) private var followFallbackCount = 2
     @AppStorage(FollowScheduler.fallbackTimeoutKey) private var followFallbackTimeout = 60
     @AppStorage(SubtitleSpeaker.trackKey) private var ttsTrack = 0
@@ -1714,6 +1724,12 @@ struct EngineSettingsView: View {
                     Toggle("追更监控", isOn: $featureFollow)
                     if featureFollow {
                         Toggle("自动下载新集", isOn: $featureFollowAutoDownload)
+                        Picker("新追更默认保留未看完集数", selection: $followKeepUnwatched) {
+                            Text("不限制").tag(0)
+                            ForEach([1, 2, 3, 5, 10], id: \.self) { value in
+                                Text("\(value) 集").tag(value)
+                            }
+                        }
                         Picker("每轮浏览器验证条数", selection: $followFallbackCount) {
                             ForEach(1...6, id: \.self) { value in
                                 Text("\(value) 条").tag(value)
@@ -1746,7 +1762,7 @@ struct EngineSettingsView: View {
                 } header: {
                     Text("智能与辅助")
                 } footer: {
-                    Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\\n\\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\\n\\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
+                    Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\n\n追更：可在追更列表长按某剧设置「保留未看完集数」——始终保留从观看进度往后的接下来 N 集未看完；看完一集删除一集并自动补下下一集；未看完满 N 时新集先挂起待下载，不会自动删除未看完的集。此处仅为新追更的默认值。\n\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\n\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
                 }
                 BtSettingsSection(onRequestCloseAll: { dismiss() })
                 Section {

@@ -19,6 +19,7 @@ final class FollowScheduler: ObservableObject {
     private var running = false
     private var lastLaunchCheck: Date?
     private var launchTask: Task<Void, Never>?
+    private var windowRefreshing: Set<UUID> = []
 
     private var fallbackLimit: Int {
         min(6, max(1, (UserDefaults.standard.object(forKey: Self.fallbackCountKey) as? Int) ?? 2))
@@ -114,26 +115,47 @@ final class FollowScheduler: ObservableObject {
         return Date().timeIntervalSince(last) >= base
     }
 
+    /// 看完删集后为保留窗口触发单条快速检查（不占浏览器兜底名额）
+    func refreshForWindow(itemID: UUID) {
+        guard FeatureFlags.followEnabled, !windowRefreshing.contains(itemID) else { return }
+        guard let item = FollowStore.shared.items.first(where: { $0.id == itemID }), item.enabled else { return }
+        windowRefreshing.insert(itemID)
+        Task { @MainActor in
+            defer { self.windowRefreshing.remove(itemID) }
+            await self.checkOne(item, force: false, allowFallback: false,
+                                timeout: self.fallbackTimeout, recordFailure: false)
+        }
+    }
+
     // MARK: - 单条检查
 
-    private func checkOne(_ item: FollowItem, force: Bool, allowFallback: Bool, timeout: TimeInterval) async {
+    private func checkOne(_ item: FollowItem, force: Bool, allowFallback: Bool,
+                          timeout: TimeInterval, recordFailure: Bool = true) async {
         if force {
             progressText = allowFallback ? ("验证中：" + item.seriesTitle) : ("检查中：" + item.seriesTitle)
         }
         let result = await FollowScout.check(item, allowFallback: allowFallback, timeout: timeout)
-
         guard result.ok else {
             let reason = result.failure
             let challengeLike = (reason == .challenged || reason == .rejected)
             if challengeLike, !allowFallback {
-                // 名额不足：不算失败，保持待兜底，下一轮优先
-                FollowStore.shared.markPendingFallback(id: item.id, reason: reason?.rawValue)
-                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》待兜底（本轮名额已用完，顺延下一轮）")
+                if recordFailure {
+                    // 名额不足：不算失败，保持待兜底，下一轮优先
+                    FollowStore.shared.markPendingFallback(id: item.id, reason: reason?.rawValue)
+                    DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》待兜底（本轮名额已用完，顺延下一轮）")
+                } else {
+                    DiagnosticsLog.write("[追更] 保留窗口刷新遇验证拦截，等待下次检查")
+                }
                 return
             }
-            FollowStore.shared.markFailure(id: item.id, reason: reason?.rawValue)
-            if let reason {
-                DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》检查失败：" + reason.rawValue)
+            if recordFailure {
+                FollowStore.shared.markFailure(id: item.id, reason: reason?.rawValue)
+                if let reason {
+                    DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》检查失败：" + reason.rawValue)
+                }
+            } else {
+                DiagnosticsLog.write("[追更] 保留窗口刷新失败（不计失败次数）："
+                                     + (reason?.rawValue ?? "未知"))
             }
             return
         }
@@ -192,6 +214,17 @@ final class FollowScheduler: ObservableObject {
                                  pageMap: result.episodePages,
                                  completion: result.completion,
                                  id: item.id)
+
+        // 保留未看完窗口：按观看进度后的接下来 N 集补下；满额时只挂起待下载
+        let updated = FollowStore.shared.items.first(where: { $0.id == item.id }) ?? item
+        if FollowWindowManager.shared.keepCount(for: updated) > 0 {
+            FollowWindowManager.shared.reconcile(itemID: item.id,
+                                                 freshLinks: result.episodeMap,
+                                                 latestOverride: pageLatest,
+                                                 newRange: newRange,
+                                                 reason: "追更检查")
+            return
+        }
 
         guard item.autoDownload || FeatureFlags.followAutoDownloadEnabled else { return }
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)

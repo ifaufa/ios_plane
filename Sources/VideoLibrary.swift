@@ -16,6 +16,12 @@ struct VideoItem: Identifiable, Codable, Equatable {
     var lastPlayedAt: Date? = nil
     /// 从「观看记录」移除的时间点（不影响视频与进度；再次播放会重新出现）
     var recentDismissedAt: Date? = nil
+    /// 来源追更条目（仅追更自动下载生成时写入）
+    var followItemID: UUID? = nil
+    /// 来源追更集号
+    var followEpisode: Int? = nil
+    /// 已看完标记（看完后删除前用于安全延迟清理与启动补偿）
+    var watchedAt: Date? = nil
 }
 
 @MainActor
@@ -424,6 +430,11 @@ final class VideoLibrary: ObservableObject {
                 .appendingPathComponent(".subtitles", isDirectory: true)
                 .appendingPathComponent(item.id.uuidString, isDirectory: true)
             try? fm.removeItem(at: legacySubtitleDir)
+            // 追更管理条目：用户手动删除的未看集记为手动移除，避免自动补回
+            if let followID = item.followItemID, let episode = item.followEpisode,
+               item.watchedAt == nil {
+                FollowStore.shared.markManuallyRemoved(id: followID, episode: episode)
+            }
         }
         items.removeAll { ids.contains($0.id) }
         save()
@@ -456,6 +467,21 @@ final class VideoLibrary: ObservableObject {
         items[index].title = trimmed
         save()
         DiagnosticsLog.write("[视频库] 重命名「" + old + "」→「" + trimmed + "」")
+    }
+
+    /// 标记已看完
+    func markWatched(id: UUID, at date: Date = Date()) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].watchedAt = date
+        save()
+    }
+
+    /// 把已有库内条目纳入某追更管理（仅写入来源与集号，不删除任何内容）
+    func attachFollowOrigin(id: UUID, followItemID: UUID, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].followItemID = followItemID
+        items[index].followEpisode = episode
+        save()
     }
 
     /// 记录播放进度

@@ -53,6 +53,14 @@ struct FollowItem: Codable, Identifiable, Equatable {
     var completedAt: Date? = nil
     /// 用户手动取消完结标记后为 true（暂停自动识别，避免下次检查又标回）
     var completionDismissed: Bool? = nil
+    /// 保留未看完集数（nil/0 = 不启用窗口；正整数 = 从观看进度往后保持接下来 N 集未看完）
+    var keepUnwatched: Int? = nil
+    /// 已看完集号（删集后仍保留，用于计算进度与防重复下载）
+    var watchedEpisodes: [Int]? = nil
+    /// 因未看完已满或暂缺直链挂起的待下载集
+    var pendingAutoEpisodes: [Int]? = nil
+    /// 用户手动删除的未看集（不自动补回）
+    var manuallyRemovedEpisodes: [Int]? = nil
 
     /// 直链有效期（秒）：带 auth 的地址通常 1 小时内失效，留余量
     static let mediaTTL: Double = 45 * 60
@@ -249,6 +257,66 @@ final class FollowStore: ObservableObject {
         items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []).filter { $0 != episode }
         items[index].hasUnread = !(items[index].pendingNewEpisodes ?? []).isEmpty
         FollowNotifier.updateBadge(unreadCount: unreadCount)
+        persist()
+    }
+
+    // MARK: - 保留未看完窗口状态
+
+    func setKeepUnwatched(id: UUID, count: Int?) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].keepUnwatched = count
+        persist()
+        DiagnosticsLog.write("[追更] 《" + items[index].seriesTitle + "》保留未看完集数="
+                             + (count.map { String($0) } ?? "0"))
+    }
+
+    /// 标记某集已看完；返回是否为新增记录
+    @discardableResult
+    func markEpisodeWatched(id: UUID, episode: Int) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        var watched = items[index].watchedEpisodes ?? []
+        let isNew = !watched.contains(episode)
+        if isNew {
+            watched.append(episode)
+            watched.sort()
+            items[index].watchedEpisodes = watched
+        }
+        items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []).filter { $0 != episode }
+        items[index].pendingAutoEpisodes = (items[index].pendingAutoEpisodes ?? []).filter { $0 != episode }
+        items[index].manuallyRemovedEpisodes = (items[index].manuallyRemovedEpisodes ?? []).filter { $0 != episode }
+        items[index].hasUnread = !(items[index].pendingNewEpisodes ?? []).isEmpty
+        persist()
+        FollowNotifier.updateBadge(unreadCount: unreadCount)
+        return isNew
+    }
+
+    func setPendingAutoEpisodes(id: UUID, episodes: [Int]) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let sorted = Array(Set(episodes)).sorted()
+        let newValue: [Int]? = sorted.isEmpty ? nil : sorted
+        guard items[index].pendingAutoEpisodes != newValue else { return }
+        items[index].pendingAutoEpisodes = newValue
+        persist()
+    }
+
+    func removePendingAutoEpisode(id: UUID, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard (items[index].pendingAutoEpisodes ?? []).contains(episode) else { return }
+        items[index].pendingAutoEpisodes = (items[index].pendingAutoEpisodes ?? []).filter { $0 != episode }
+        if items[index].pendingAutoEpisodes?.isEmpty == true { items[index].pendingAutoEpisodes = nil }
+        persist()
+    }
+
+    /// 标记某集被用户手动删除（不算已看完，之后不自动补回）
+    func markManuallyRemoved(id: UUID, episode: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        var list = items[index].manuallyRemovedEpisodes ?? []
+        guard !list.contains(episode) else { return }
+        list.append(episode)
+        list.sort()
+        items[index].manuallyRemovedEpisodes = list
+        items[index].pendingAutoEpisodes = (items[index].pendingAutoEpisodes ?? []).filter { $0 != episode }
+        if items[index].pendingAutoEpisodes?.isEmpty == true { items[index].pendingAutoEpisodes = nil }
         persist()
     }
 

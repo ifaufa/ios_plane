@@ -14,6 +14,7 @@ struct PlaneM3U8App: App {
                 .onAppear {
                     downloads.library = library
                     FollowScheduler.shared.library = library
+                    FollowWindowManager.shared.library = library
                     FollowScheduler.shared.checkOnLaunch()
                     SubtitleCenter.cleanupEmptySubtitleDirectories()
                 }

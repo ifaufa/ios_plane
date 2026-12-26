@@ -6,8 +6,10 @@ struct FollowListView: View {
     @State private var checking = false
     @State private var missingTarget: FollowItem?
     @State private var coverTarget: FollowItem?
+    @State private var windowTarget: FollowItem?
 
     @ObservedObject private var scheduler = FollowScheduler.shared
+    @ObservedObject private var window = FollowWindowManager.shared
 
     var body: some View {
         List {
@@ -59,6 +61,9 @@ struct FollowListView: View {
         }
         .sheet(item: $coverTarget) { item in
             CoverEditSheet(item: item)
+        }
+        .sheet(item: $windowTarget) { item in
+            KeepUnwatchedSheet(item: item)
         }
         .task { await FollowScheduler.shared.checkAll(force: false) }
     }
@@ -169,6 +174,23 @@ struct FollowListView: View {
                     .foregroundStyle(.secondary)
             }
 
+            let keepN = window.keepCount(for: item)
+            if keepN > 0 {
+                let unwatched = window.unwatchedItems(for: item).count
+                let pending = item.pendingAutoEpisodes ?? []
+                HStack(spacing: 6) {
+                    Text("未看完 \(unwatched)/\(keepN) 集")
+                    if !pending.isEmpty {
+                        Text("· 待下载 " + pending.prefix(3).map { "第\($0)集" }.joined(separator: "、") +
+                             (pending.count > 3 ? " 等 \(pending.count) 集" : ""))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
             HStack(spacing: 10) {
                 Button("补下缺失集") { missingTarget = item }
                     .font(.caption.weight(.semibold))
@@ -213,6 +235,11 @@ struct FollowListView: View {
                 store.update(id: item.id) { $0.autoDownload.toggle() }
             } label: {
                 Label(item.autoDownload ? "关闭自动下载" : "开启自动下载", systemImage: "arrow.down.circle")
+            }
+            Button {
+                windowTarget = item
+            } label: {
+                Label("保留未看完集数…", systemImage: "number.circle")
             }
             Button {
                 Task { await FollowScheduler.shared.checkAll(force: true) }
@@ -635,7 +662,15 @@ struct FollowConfirmSheet: View {
             item.coverFile = pooled
         }
         item.lastCheckedAt = Date()
+        let defaultKeep = FeatureFlags.followKeepUnwatched
+        if defaultKeep > 0 {
+            item.keepUnwatched = defaultKeep
+            item.autoDownload = true
+        }
         let added = FollowStore.shared.add(item)
+        if added, defaultKeep > 0 {
+            FollowWindowManager.shared.setKeepUnwatched(itemID: item.id, count: defaultKeep)
+        }
         FollowNotifier.ensureAuthorization()
 
         // 后台下载封面（不阻塞添加；已有暂存池封面则不覆盖）
@@ -654,5 +689,77 @@ struct FollowConfirmSheet: View {
         }
         _ = added
         dismiss()
+    }
+}
+
+/// 保留未看完集数设置（每天从观看进度往后保留接下来 N 集未看完）
+private struct KeepUnwatchedSheet: View {
+    let itemID: UUID
+    @ObservedObject private var store = FollowStore.shared
+    @ObservedObject private var window = FollowWindowManager.shared
+    @State private var count: Int
+    @Environment(\.dismiss) private var dismiss
+
+    init(item: FollowItem) {
+        self.itemID = item.id
+        _count = State(initialValue: FollowWindowManager.shared.keepCount(for: item))
+    }
+
+    private var item: FollowItem? {
+        store.items.first(where: { $0.id == itemID })
+    }
+
+    private var matches: [VideoItem] {
+        guard let item else { return [] }
+        return window.matchingExistingItems(for: item)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Stepper(value: $count, in: 0...99) {
+                        Text(count == 0 ? "不限制（关闭）" : "保留未看完 \(count) 集")
+                    }
+                } header: {
+                    Text("保留未看完集数")
+                } footer: {
+                    Text("N 是未看完的待看集数，不是库内总集数。从观看进度往后按顺序保持接下来 N 集未看完；看完一集删除该集并自动补下下一集；未看完已满 N 时新集先挂起待下载，不下载、不自动删除未看完的集。")
+                }
+
+                if count > 0, let item {
+                    Section {
+                        if matches.isEmpty {
+                            Text("库内没有需要纳入的已有条目")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("库内检测到 \(matches.count) 个匹配条目，保存后将纳入该剧管理（只计为未看完，不会自动删除未看完的集）")
+                        }
+                        if let watched = item.watchedEpisodes, !watched.isEmpty {
+                            Text("已记录看完：" + watched.map { "第\($0)集" }.joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        Text("首次开启会把匹配条目纳入管理；若现有未看完已超过 N 集，不会自动删除未看完，只暂停补下，等看完后自然收敛。")
+                    }
+                }
+
+                Section {
+                    Button("保存") {
+                        window.setKeepUnwatched(itemID: itemID, count: count)
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("保留未看完集数")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

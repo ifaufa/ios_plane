@@ -27,6 +27,12 @@ struct DownloadTaskInfo: Identifiable, Equatable {
     }
 }
 
+/// 追更自动下载来源（随任务持久化，下载成功入库时写回视频条目）
+struct DownloadOrigin: Codable, Equatable {
+    var followItemID: UUID
+    var episode: Int
+}
+
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
@@ -56,6 +62,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private var pending: [(url: URL, title: String)] = []
     /// 因并发上限被挂起的"已有分片任务"（恢复而非重建，避免丢进度）
     private var pendingSegmentResume: [String] = []
+    /// 批量停止中：暂停单个任务时禁止自动推进队列，避免 stopAll 期间启动新任务造成孤儿下载
+    private var isBatchStopping = false
     private var pendingTitles: [String: String] = [:]
     private var durations: [String: Double] = [:]
     private var progressMarks: [String: CFTimeInterval] = [:]
@@ -91,6 +99,19 @@ final class DownloadManager: NSObject, ObservableObject {
         var addedAt: Date
         /// 是否由用户主动暂停（只有 true 才在重启后保持暂停）
         var pausedByUser: Bool? = nil
+        /// 追更自动下载来源
+        var origin: DownloadOrigin? = nil
+    }
+
+    /// 追更自动下载来源（按任务 id 记录，完成/移出时清理）
+    private var origins: [String: DownloadOrigin] = [:]
+
+    /// 指定追更集是否已有对应下载任务（排队/下载/暂停/失败均算）
+    func hasTask(followItemID: UUID, episode: Int) -> Bool {
+        tasks.contains { task in
+            guard let origin = origins[task.id] else { return false }
+            return origin.followItemID == followItemID && origin.episode == episode
+        }
     }
 
     /// 用户主动暂停的任务 id（重启后保持暂停，不被自动续传覆盖）
@@ -125,8 +146,9 @@ final class DownloadManager: NSObject, ObservableObject {
         // ① 先按清单恢复全部任务（保证数量不丢）
         //    关键：只有「用户主动暂停」才保持暂停，其余一律按待下载处理（由 autoResume 决定是否继续）
         for p in persisted {
-            guard let url = URL(string: p.url),
-                  !tasks.contains(where: { $0.id == p.id }) else { continue }
+            guard let url = URL(string: p.url) else { continue }
+            if let origin = p.origin { origins[p.id] = origin }
+            guard !tasks.contains(where: { $0.id == p.id }) else { continue }
             addedAt[p.id] = p.addedAt
             let userPaused = p.pausedByUser ?? (p.status == "paused")
             var status: DownloadTaskInfo.Status = .queued
@@ -227,7 +249,8 @@ final class DownloadManager: NSObject, ObservableObject {
             list.append(PersistedTask(id: task.id, url: task.url.absoluteString, title: task.title,
                                       status: statusText, codecStatus: task.codecStatus,
                                       failure: failure, addedAt: at,
-                                      pausedByUser: pausedByUserIDs.contains(task.id)))
+                                      pausedByUser: pausedByUserIDs.contains(task.id),
+                                      origin: origins[task.id]))
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -269,10 +292,22 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - 用户操作
 
-    func start(url: URL, title: String, codecStatus: String? = nil) {
+    func start(url: URL, title: String, codecStatus: String? = nil, origin: DownloadOrigin? = nil) {
         let id = url.absoluteString
-        guard !tasks.contains(where: { $0.id == id }) else { return }
+        if tasks.contains(where: { $0.id == id }) {
+            // 同 URL 任务已存在（例如手动补下中）：若窗口需要归属，补上来源
+            if let origin, origins[id] == nil {
+                origins[id] = origin
+                persistNow()
+            }
+            return
+        }
 
+        if let origin {
+            origins[id] = origin
+        } else {
+            origins.removeValue(forKey: id)
+        }
         addedAt[id] = Date()
         pausedByUserIDs.remove(id)
         if activeCount < maxConcurrent {
@@ -307,18 +342,26 @@ final class DownloadManager: NSObject, ObservableObject {
             resume(task)
             resumed += 1
         }
-        DiagnosticsLog.write("[下载] 全部开始 恢复=" + String(resumed) + " 条")
+        SegmentRunner.shared.resetAdaptiveSpeedTracking()
+        DiagnosticsLog.write("[下载] 全部开始 恢复=" + String(resumed) + " 条 活跃=" + String(activeCount))
     }
 
-    /// 全部停止：暂停所有正在下载与排队中的任务
+    /// 全部停止：暂停所有正在下载与排队中的任务（批量期间不推进队列，避免启动孤儿任务）
     func stopAll() {
         let snapshot = tasks
         var paused = 0
+        isBatchStopping = true
         for task in snapshot where task.status == .downloading || task.status == .queued {
-            pause(task)
+            pause(task, scheduleNext: false)
             paused += 1
         }
-        DiagnosticsLog.write("[下载] 全部停止 暂停=" + String(paused) + " 条")
+        // 清空待启动队列的残留（队列中任务已在上面暂停并从队列移除）
+        pending.removeAll()
+        pendingSegmentResume.removeAll()
+        isBatchStopping = false
+        persistNow()
+        SegmentRunner.shared.resetAdaptiveSpeedTracking()
+        DiagnosticsLog.write("[下载] 全部停止 暂停=" + String(paused) + " 条 活跃=" + String(activeCount))
     }
     /// 统一进度更新入口：任何进度前进都应清除"卡住"标记
     func noteProgress(id: String, progress: Double) {
@@ -335,27 +378,39 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(_ info: DownloadTaskInfo) {
+        pause(info, scheduleNext: true)
+    }
+
+    private func pause(_ info: DownloadTaskInfo, scheduleNext: Bool) {
         pausedByUserIDs.insert(info.id)
+        // 无论当前状态，先从两个待启动队列移除
+        pending.removeAll { $0.url.absoluteString == info.id }
+        pendingSegmentResume.removeAll { $0 == info.id }
+
         if SegmentRunner.shared.state(of: info.id) != nil {
             SegmentRunner.shared.pause(info.id)
             update(info.id) { $0.status = .paused; $0.stalled = false }
-            persistNow()
-            startNextIfNeeded()
+            DiagnosticsLog.write("[下载] 暂停任务 \(info.title) 活跃=\(activeCount)/\(maxConcurrent) 批量=\(isBatchStopping)")
+            if scheduleNext && !isBatchStopping {
+                persistNow()
+                startNextIfNeeded()
+            }
             return
         }
         switch info.status {
         case .queued:
-            pending.removeAll { $0.url.absoluteString == info.id }
-        pendingSegmentResume.removeAll { $0 == info.id }
             update(info.id) { $0.status = .paused }
         case .downloading:
             update(info.id) { $0.status = .paused; $0.stalled = false }
             progressMarks.removeValue(forKey: info.id)
             cancelSessionTask(id: info.id)
-            persistNow()
-            startNextIfNeeded()
         case .paused, .failed:
             break
+        }
+        DiagnosticsLog.write("[下载] 暂停任务 \(info.title) 活跃=\(activeCount)/\(maxConcurrent) 批量=\(isBatchStopping)")
+        if scheduleNext && !isBatchStopping {
+            persistNow()
+            startNextIfNeeded()
         }
     }
 
@@ -369,16 +424,20 @@ final class DownloadManager: NSObject, ObservableObject {
             if activeCount < maxConcurrent {
                 SegmentRunner.shared.resume(info.id)
                 update(info.id) { $0.status = .downloading }
+                DiagnosticsLog.write("[下载] 恢复任务 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
             } else {
                 if !pendingSegmentResume.contains(info.id) { pendingSegmentResume.append(info.id) }
                 update(info.id) { $0.status = .queued }
+                DiagnosticsLog.write("[下载] 排队等待 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
             }
+            persistNow()
             return
         }
         if activeCount < maxConcurrent {
             begin(url: info.url, title: info.title)
         } else {
             pending.append((info.url, info.title))
+            DiagnosticsLog.write("[下载] 排队等待 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
         }
         persistNow()
     }
@@ -445,6 +504,7 @@ final class DownloadManager: NSObject, ObservableObject {
         progressMarks.removeValue(forKey: info.id)
         addedAt.removeValue(forKey: info.id)
         pausedByUserIDs.remove(info.id)
+        origins.removeValue(forKey: info.id)
         cancelSessionTask(id: info.id)
         persistNow()
         startNextIfNeeded()
@@ -501,6 +561,7 @@ final class DownloadManager: NSObject, ObservableObject {
             let destination = VideoLibrary.assetsDir.appendingPathComponent(folder, isDirectory: true)
             do {
                 try FileManager.default.moveItem(at: workDir, to: destination)
+                let origin = origins[id]
                 let item = VideoItem(
                     id: UUID(),
                     title: title,
@@ -509,9 +570,14 @@ final class DownloadManager: NSObject, ObservableObject {
                     duration: verify.duration,
                     fileSize: Self.directorySize(destination),
                     createdAt: Date(),
-                    lastPosition: nil
+                    lastPosition: nil,
+                    followItemID: origin?.followItemID,
+                    followEpisode: origin?.episode
                 )
                 library?.add(item)
+                if let origin {
+                    FollowWindowManager.shared.handleDownloadCompleted(item: item, origin: origin)
+                }
                 SegmentRunner.shared.release(id)
                 reportSuccess(title: title, size: item.fileSize)
                 finishTask(id: id)
@@ -551,6 +617,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             try FileManager.default.moveItem(at: report.url, to: destination)
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? report.bytes
+            let origin = origins[id]
             let item = VideoItem(
                 id: UUID(),
                 title: title,
@@ -559,9 +626,14 @@ final class DownloadManager: NSObject, ObservableObject {
                 duration: mergedVerify.duration,
                 fileSize: size,
                 createdAt: Date(),
-                lastPosition: nil
+                lastPosition: nil,
+                followItemID: origin?.followItemID,
+                followEpisode: origin?.episode
             )
             library?.add(item)
+            if let origin {
+                FollowWindowManager.shared.handleDownloadCompleted(item: item, origin: origin)
+            }
             SegmentRunner.shared.release(id)
             finishTask(id: id)
         } catch {
@@ -608,6 +680,9 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func begin(url: URL, title: String) {
         let id = url.absoluteString
+        // 防御：被用户暂停/处于暂停状态的任务绝不能被队列重新启动
+        if pausedByUserIDs.contains(id) { return }
+        if let current = tasks.first(where: { $0.id == id }), current.status == .paused { return }
         pausedByUserIDs.remove(id)
         pendingTitles[id] = title
         progressMarks[id] = CACurrentMediaTime()
@@ -619,6 +694,7 @@ final class DownloadManager: NSObject, ObservableObject {
         } else {
             tasks.append(DownloadTaskInfo(id: id, url: url, title: title, progress: 0, status: .downloading))
         }
+        DiagnosticsLog.write("[下载] 开始任务 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
 
         if useSegmentEngine {
             SegmentRunner.shared.start(id: id, title: title, url: url)
@@ -643,15 +719,22 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func startNextIfNeeded() {
+        guard !isBatchStopping else { return }
         // 先恢复被并发上限挂起的分片任务（保留已有进度）
         while activeCount < maxConcurrent, !pendingSegmentResume.isEmpty {
             let id = pendingSegmentResume.removeFirst()
-            guard let task = tasks.first(where: { $0.id == id }) else { continue }
+            guard let task = tasks.first(where: { $0.id == id }),
+                  task.status != .paused,
+                  !pausedByUserIDs.contains(id) else { continue }
             SegmentRunner.shared.resume(id)
             update(id) { $0.status = .downloading; $0.stalled = false }
+            DiagnosticsLog.write("[下载] 恢复队列任务 \(task.title) 活跃=\(activeCount)/\(maxConcurrent)")
         }
         while activeCount < maxConcurrent, !pending.isEmpty {
             let next = pending.removeFirst()
+            let nextID = next.url.absoluteString
+            if pausedByUserIDs.contains(nextID) { continue }
+            if let current = tasks.first(where: { $0.id == nextID }), current.status == .paused { continue }
             begin(url: next.url, title: next.title)
         }
     }
@@ -787,6 +870,7 @@ final class DownloadManager: NSObject, ObservableObject {
         progressMarks.removeValue(forKey: id)
         addedAt.removeValue(forKey: id)
         pausedByUserIDs.remove(id)
+        origins.removeValue(forKey: id)
         persistNow()
         startNextIfNeeded()
     }
@@ -821,6 +905,7 @@ extension DownloadManager: AVAssetDownloadDelegate {
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                 let durationSeconds = await self.duration(of: assetDownloadTask, id: id)
                 let title = self.pendingTitles[id] ?? assetDownloadTask.urlAsset.url.deletingPathExtension().lastPathComponent
+                let origin = self.origins[id]
                 let item = VideoItem(
                     id: UUID(),
                     title: title,
@@ -829,9 +914,14 @@ extension DownloadManager: AVAssetDownloadDelegate {
                     duration: durationSeconds,
                     fileSize: size,
                     createdAt: Date(),
-                    lastPosition: nil
+                    lastPosition: nil,
+                    followItemID: origin?.followItemID,
+                    followEpisode: origin?.episode
                 )
                 self.library?.add(item)
+                if let origin {
+                    FollowWindowManager.shared.handleDownloadCompleted(item: item, origin: origin)
+                }
                 self.reportSuccess(title: title, size: size)
                 self.finishTask(id: id)
             } catch {

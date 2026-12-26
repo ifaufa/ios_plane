@@ -85,6 +85,10 @@ final class PlaybackStore: ObservableObject {
 
     var onProgress: ((UUID, Double) -> Void)?
     var onClose: (() -> Void)?
+    /// 当前集判定为看完（自然播完或接近结尾）
+    var onEpisodeCompleted: ((VideoItem) -> Void)?
+    /// 播放器关闭或切换到别的条目（用于处理延迟删除）
+    var onPlaybackStoppedOrSwitched: (() -> Void)?
 
     // MARK: - 连播
 
@@ -116,6 +120,8 @@ final class PlaybackStore: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var countdownTimer: Timer?
     private var pendingAutoNext = false
+    /// 当前条目是否已上报过“看完”（防重复）
+    private var completedReportedVideoID: UUID?
     /// 本集是否已触发过片尾倒计时（防重复）
     private var outroTriggered = false
     /// 本集不再跳片尾（取消 / 本集不跳过 / 从头播放）
@@ -183,6 +189,9 @@ final class PlaybackStore: ObservableObject {
     // MARK: - 打开 / 关闭
 
     func open(video: VideoItem, url: URL, fromBeginning: Bool = false) {
+        if video.id != videoID || fromBeginning {
+            completedReportedVideoID = nil
+        }
         if videoID == video.id {
             if fromBeginning {
                 // 从头播放：同一条目也强制重载到 0
@@ -327,6 +336,7 @@ final class PlaybackStore: ObservableObject {
         isPlaying = false
         if !keepFullscreen { isFullscreen = false }
         expectsPlaying = false
+        onPlaybackStoppedOrSwitched?()
         if notify { onClose?() }
     }
 
@@ -489,6 +499,7 @@ final class PlaybackStore: ObservableObject {
                     guard let ended = note.object as? AVPlayerItem,
                           ended === self.player.currentItem else { return }
                     guard !self.isLooping else { return }
+                    self.markCurrentEpisodeCompletedIfNeeded()
                     self.beginCountdown(reason: "播放结束", ignoreOutroSuppressed: true)
                 }
             }
@@ -503,8 +514,31 @@ final class PlaybackStore: ObservableObject {
                 if let id = self.videoID { self.onProgress?(id, seconds) }
             }
             self.isPlaying = self.player.rate > 0
-            if seconds.isFinite { self.checkOutro(at: seconds) }
+            if seconds.isFinite {
+                self.checkOutro(at: seconds)
+                self.checkEpisodeCompletion(at: seconds)
+            }
         }
+    }
+
+    /// 接近结尾判定看完（覆盖自动跳过片尾导致未触发 DidPlayToEnd 的情况）
+    private func checkEpisodeCompletion(at seconds: Double) {
+        guard !isLooping, expectsPlaying, !scrubbing,
+              let video = currentVideo, completedReportedVideoID != video.id else { return }
+        guard let item = player.currentItem else { return }
+        let duration = item.duration.seconds
+        guard duration.isFinite, duration > 1, seconds > 0 else { return }
+        let remaining = duration - seconds
+        let threshold = max(1.0, min(10.0, duration * 0.02))
+        guard remaining <= threshold, seconds >= duration * 0.9 else { return }
+        markCurrentEpisodeCompletedIfNeeded()
+    }
+
+    private func markCurrentEpisodeCompletedIfNeeded() {
+        guard let video = currentVideo, completedReportedVideoID != video.id else { return }
+        completedReportedVideoID = video.id
+        DiagnosticsLog.write("[播放] 判定看完：" + video.title)
+        onEpisodeCompleted?(video)
     }
 
     private func detachObserver() {
@@ -578,6 +612,7 @@ final class PlaybackStore: ObservableObject {
         // 「本集结束」定时：不再自动连播
         if stopAtEpisodeEnd {
             DiagnosticsLog.write("[定时] 本集结束 → 停止播放")
+            markCurrentEpisodeCompletedIfNeeded()
             finishPlayback()
             return
         }
@@ -590,6 +625,7 @@ final class PlaybackStore: ObservableObject {
             return
         }
         outroTriggered = true
+        markCurrentEpisodeCompletedIfNeeded()
         countdownNext = next
         countdownRemaining = countdownTotal
         DiagnosticsLog.write("[播放] \(reason) → \(countdownTotal) 秒后播放 \(next.title)")
@@ -609,6 +645,7 @@ final class PlaybackStore: ObservableObject {
 
     private func performNextEpisode() {
         guard let next = countdownNext else { return }
+        markCurrentEpisodeCompletedIfNeeded()
         countdownNext = nil
         countdownRemaining = 0
         pendingAutoNext = true
