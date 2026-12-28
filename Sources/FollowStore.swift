@@ -157,6 +157,8 @@ final class FollowStore: ObservableObject {
     func markRead(id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].hasUnread = false
+        // 标记已读即终结当前所有未读新集；否则后续下载/看完按 pendingNewEpisodes 重算会把 NEW 重新点亮
+        items[index].pendingNewEpisodes = nil
         persist()
         FollowNotifier.updateBadge(unreadCount: unreadCount)
     }
@@ -229,7 +231,8 @@ final class FollowStore: ObservableObject {
             items[index].lastUpdatedAt = Date()
             if let link = map[pageLatest] { items[index].latestEpisodeURL = link }
             let fresh = newRange.filter { $0 > 0 }
-            items[index].pendingNewEpisodes = (items[index].pendingNewEpisodes ?? []) + fresh
+            let merged = Array(Set((items[index].pendingNewEpisodes ?? []) + fresh)).sorted()
+            items[index].pendingNewEpisodes = merged.isEmpty ? nil : merged
             items[index].hasUnread = true
             FollowNotifier.notifyEpisodes(series: items[index].seriesTitle,
                                           episodes: fresh,
@@ -395,6 +398,12 @@ final class FollowStore: ObservableObject {
                 }
                 if !media.isEmpty { migrated.mediaMap = media }
                 if !pages.isEmpty { migrated.episodePageMap = pages }
+            }
+            // 清理旧版本遗留的“已读但仍有 pendingNewEpisodes”不一致状态
+            if !migrated.hasUnread {
+                migrated.pendingNewEpisodes = nil
+            } else if migrated.pendingNewEpisodes?.isEmpty == true {
+                migrated.pendingNewEpisodes = nil
             }
             return migrated
         }
