@@ -113,6 +113,29 @@ final class FollowStore: ObservableObject {
             && $0.pageURL == item.pageURL }) {
             items[index].latestEpisode = max(items[index].latestEpisode, item.latestEpisode)
             if let url = item.latestEpisodeURL { items[index].latestEpisodeURL = url }
+            // 合并重新识别到的集地址，避免重新添加追更后仍缺少旧集信息
+            if let incomingMedia = item.mediaMap, !incomingMedia.isEmpty {
+                var media = items[index].mediaMap ?? [:]
+                var stamps = items[index].mediaAddedAt ?? [:]
+                let now = Date().timeIntervalSince1970
+                for (episode, link) in incomingMedia where !link.isEmpty {
+                    media[episode] = link
+                    stamps[episode] = now
+                    items[index].knownEpisodes[episode] = link
+                }
+                items[index].mediaMap = media
+                items[index].mediaAddedAt = stamps
+            }
+            if let incomingPages = item.episodePageMap, !incomingPages.isEmpty {
+                var pages = items[index].episodePageMap ?? [:]
+                for (episode, link) in incomingPages where !link.isEmpty {
+                    pages[episode] = link
+                    if items[index].knownEpisodes[episode] == nil {
+                        items[index].knownEpisodes[episode] = link
+                    }
+                }
+                items[index].episodePageMap = pages
+            }
             persist()
             return false
         }
@@ -178,14 +201,18 @@ final class FollowStore: ObservableObject {
             for (episode, link) in map {
                 media[episode] = link
                 stamps[episode] = now
+                items[index].knownEpisodes[episode] = link
             }
             items[index].mediaMap = media
             items[index].mediaAddedAt = stamps
         }
         if !pageMap.isEmpty {
             var pages = items[index].episodePageMap ?? [:]
-            for (episode, link) in pageMap where pages[episode] == nil {
+            for (episode, link) in pageMap {
                 pages[episode] = link
+                if items[index].knownEpisodes[episode] == nil {
+                    items[index].knownEpisodes[episode] = link
+                }
             }
             items[index].episodePageMap = pages
         }
@@ -380,6 +407,7 @@ final class FollowStore: ObservableObject {
         var map = items[index].mediaMap ?? [:]
         map[episode] = url
         items[index].mediaMap = map
+        items[index].knownEpisodes[episode] = url
         var stamps = items[index].mediaAddedAt ?? [:]
         stamps[episode] = Date().timeIntervalSince1970
         items[index].mediaAddedAt = stamps

@@ -379,8 +379,13 @@ struct MissingEpisodesSheet: View {
     @State private var selected: Set<Int> = []
     @State private var loaded = false
 
+    /// 弹窗打开期间追更检查可能更新条目，始终以 store 中最新数据为准
+    private var currentItem: FollowItem {
+        store.items.first(where: { $0.id == item.id }) ?? item
+    }
+
     private var list: [(episode: Int, media: String?, page: String?, owned: Bool)] {
-        FollowScheduler.shared.episodeRows(for: item)
+        FollowScheduler.shared.episodeRows(for: currentItem)
     }
 
     /// 可勾选的集（库内没有且存在直链）
@@ -419,7 +424,7 @@ struct MissingEpisodesSheet: View {
                             Button("打开该集") {
                                 if let page = row.page, let url = URL(string: page) {
                                     BrowserPresenter.shared.open(url: url,
-                                                                 backfillItemID: item.id,
+                                                                 backfillItemID: currentItem.id,
                                                                  backfillEpisode: row.episode)
                                     dismiss()
                                 }
@@ -489,14 +494,19 @@ struct MissingEpisodesSheet: View {
                 selected.removeAll()      // 默认全不选
             }
         }
+        .onChange(of: store.items) { _ in
+            let valid = Set(selectableEpisodes)
+            selected = selected.intersection(valid)
+        }
     }
 
     private func run() {
+        let current = currentItem
         for episode in selected.sorted() {
-            guard let text = item.mediaURL(episode), let url = URL(string: text) else { continue }
+            guard let text = current.mediaURL(episode), let url = URL(string: text) else { continue }
             DownloadManager.shared.start(url: url,
-                                         title: item.seriesTitle + " 第" + String(episode) + "集")
-            store.markEpisodeHandled(id: item.id, episode: episode)
+                                         title: current.seriesTitle + " 第" + String(episode) + "集")
+            store.markEpisodeHandled(id: current.id, episode: episode)
         }
         DiagnosticsLog.write("[追更] 补下缺失集 " + String(selected.count) + " 集")
         dismiss()

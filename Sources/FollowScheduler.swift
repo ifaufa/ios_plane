@@ -283,11 +283,15 @@ final class FollowScheduler: ObservableObject {
 
     func episodeRows(for item: FollowItem) -> [(episode: Int, media: String?, page: String?, owned: Bool)] {
         let owned = ownedEpisodes(seriesTitle: item.seriesTitle)
-        let latest = max(item.latestEpisode, item.seenEdge)
-        return item.knownEpisodes.keys
-            .filter { $0 <= latest }
-            .sorted()
-            .map { ($0, item.mediaURL($0), item.pageURL($0), owned.contains($0)) }
+        let knownMax = max(item.knownEpisodes.keys.max() ?? 0,
+                           item.mediaMap?.keys.max() ?? 0,
+                           item.episodePageMap?.keys.max() ?? 0)
+        let latest = max(item.latestEpisode, item.seenEdge, knownMax)
+        guard latest >= 1 else { return [] }
+        // 以 1...latest 作为完整集号框架，避免只列出添加追更时解析到的 knownEpisodes 旧快照
+        return (1...latest).map { episode in
+            (episode, item.mediaURL(episode), item.pageURL(episode), owned.contains(episode))
+        }
     }
 
     private func normalize(_ text: String) -> String {
