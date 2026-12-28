@@ -2,10 +2,11 @@ import Foundation
 import SwiftUI
 
 /// 追更「未看完待看集数」窗口管理：
-/// - N = 未看完待看集数（不是库内该剧总集数）
-/// - 只删除已看完的集；未看完的集永不自动删除
+/// - N = 未看完待看集数（不是库内该剧总集数），同时库内该剧在可维持时保持 N 集总数
+/// - 已看完的集先作为“已看完占位”保留，不立即删除
+/// - 新集下载成功入库、库内总数超过 N 时，才删除最早的已看完占位；未看完的集永不自动删除
 /// - 补下顺序：从观看进度往后，按集号顺序保持接下来 N 集未看完
-/// - 未看完已满 N 时新集挂起为待下载；看完一集删一集后补一集
+/// - 未看完已满 N 时新集挂起为待下载；看完一集后补一集（下载成功后才替换旧已看完占位）
 /// - 现有「补下缺失集」逻辑保持不变，不依赖也不修改本窗口数据
 @MainActor
 final class FollowWindowManager: ObservableObject {
@@ -17,6 +18,8 @@ final class FollowWindowManager: ObservableObject {
     @Published private(set) var revision = 0
 
     private var pendingDeletionIDs: [UUID] = []
+    /// 因已看完占位暂受保护（播放中/剪辑引用）而等待后续重试的超额清理剧集
+    private var pendingTrimFollowIDs: Set<UUID> = []
     private var didStartupReconcile = false
 
     private init() {}
@@ -43,6 +46,11 @@ final class FollowWindowManager: ObservableObject {
 
     func unwatchedItems(for item: FollowItem) -> [VideoItem] {
         (currentLibrary?.items ?? []).filter { isUnwatched($0, item: item) }
+    }
+
+    /// 该追更管理的库内条目（包含保留的已看完占位）
+    func managedItems(for item: FollowItem) -> [VideoItem] {
+        (currentLibrary?.items ?? []).filter { $0.followItemID == item.id }
     }
 
     /// 库内尚未纳入追更管理、但按标题可匹配该剧的条目（首次开启窗口时展示/接管）
@@ -234,6 +242,9 @@ final class FollowWindowManager: ObservableObject {
             FollowStore.shared.markEpisodeHandled(id: origin.followItemID, episode: episode)
             FollowStore.shared.removePendingAutoEpisode(id: origin.followItemID, episode: episode)
         }
+        // 新集已入库：只有此时才按库内总数超额清理已看完占位（下载成功后才替换旧集）
+        enqueueWatchedExcess(for: origin.followItemID)
+        processPendingDeletions()
         reconcile(itemID: origin.followItemID, reason: "新集下载完成")
         bump()
     }
@@ -253,8 +264,7 @@ final class FollowWindowManager: ObservableObject {
         if newly {
             DiagnosticsLog.write("[追更] 《" + item.seriesTitle + "》已看完 第" + String(episode) + "集")
         }
-        if !pendingDeletionIDs.contains(videoID) { pendingDeletionIDs.append(videoID) }
-        processPendingDeletions()
+        // 已看完先保留为占位，不立即删除；有新集下载成功入库后才按超额替换清理
         reconcile(itemID: followID, reason: "看完第" + String(episode) + "集")
         if needsLinkRefresh(itemID: followID) {
             FollowScheduler.shared.refreshForWindow(itemID: followID)
@@ -262,55 +272,109 @@ final class FollowWindowManager: ObservableObject {
         bump()
     }
 
-    /// 处理延迟删除队列（跳过正在播放 / 倒计时下一集 / 剪辑清单引用的条目）
-    func processPendingDeletions() {
-        guard let library = currentLibrary else { return }
+    /// 仅当库内该追更条目总数超过 N 时，挑选最早的已看完占位加入删除队列（未看完永不删除）
+    private func enqueueWatchedExcess(for itemID: UUID) {
+        guard let library = currentLibrary,
+              let item = FollowStore.shared.items.first(where: { $0.id == itemID }) else { return }
+        let keep = keepCount(for: item)
+        guard keep > 0 else {
+            pendingTrimFollowIDs.remove(itemID)
+            return
+        }
+        let managed = library.items.filter { $0.followItemID == item.id }
+        let excess = managed.count - keep
+        guard excess > 0 else {
+            pendingTrimFollowIDs.remove(itemID)
+            return
+        }
         let playing = Set([PlaybackStore.shared.currentVideo?.id,
                            PlaybackStore.shared.countdownNext?.id].compactMap { $0 })
         let editing = Set(SegmentEditStore.shared.clips.map { $0.sourceID })
-        var keepPending: [UUID] = []
-        var deletable: Set<UUID> = []
-        for id in pendingDeletionIDs {
-            guard let video = library.items.first(where: { $0.id == id }) else { continue }
-            if playing.contains(id) || editing.contains(id) {
-                keepPending.append(id)
-                continue
-            }
-            let watchedByFollow: Bool = {
-                guard let followID = video.followItemID, let episode = video.followEpisode,
-                      let item = FollowStore.shared.items.first(where: { $0.id == followID }) else { return false }
-                return (item.watchedEpisodes ?? []).contains(episode)
-            }()
-            guard video.watchedAt != nil || watchedByFollow else { continue }
-            if video.watchedAt == nil { library.markWatched(id: id) }
-            deletable.insert(id)
+        let watchedSet = Set(item.watchedEpisodes ?? [])
+        let watchedManaged = managed.filter { video in
+            guard let episode = video.followEpisode else { return false }
+            return video.watchedAt != nil || watchedSet.contains(episode)
         }
-        pendingDeletionIDs = keepPending
-        guard !deletable.isEmpty else { return }
-        let titles = library.items.filter { deletable.contains($0.id) }.map { $0.title }
-        library.remove(ids: deletable)
-        DiagnosticsLog.write("[追更] 已看完自动清理 " + String(deletable.count) + " 集："
-                             + titles.joined(separator: "、"))
-        bump()
+        let candidates = watchedManaged.filter { video in
+            !playing.contains(video.id) && !editing.contains(video.id)
+        }.sorted { lhs, rhs in
+            let le = lhs.followEpisode ?? 0
+            let re = rhs.followEpisode ?? 0
+            if le != re { return le < re }
+            return lhs.createdAt < rhs.createdAt
+        }
+        var selected = 0
+        for video in candidates {
+            guard selected < excess else { break }
+            if !pendingDeletionIDs.contains(video.id) {
+                pendingDeletionIDs.append(video.id)
+            }
+            selected += 1
+        }
+        let protectedWatched = watchedManaged.count - candidates.count
+        if selected < excess && protectedWatched > 0 {
+            pendingTrimFollowIDs.insert(itemID)
+        } else {
+            pendingTrimFollowIDs.remove(itemID)
+        }
     }
 
-    /// App 启动后的补偿对账：清理已看完但未删成的遗留条目，并检查各窗口
-    func startupReconcile() {
+    /// 处理延迟删除队列（跳过正在播放 / 倒计时下一集 / 剪辑清单引用的条目）
+    /// 仅删除由“新集入库后超额清理”加入的已看完占位；受保护条目保留待后续重试
+    func processPendingDeletions() {
         guard let library = currentLibrary else { return }
+        var changed = false
+        for pass in 0..<2 {
+            let playing = Set([PlaybackStore.shared.currentVideo?.id,
+                               PlaybackStore.shared.countdownNext?.id].compactMap { $0 })
+            let editing = Set(SegmentEditStore.shared.clips.map { $0.sourceID })
+            var keepPending: [UUID] = []
+            var deletable: Set<UUID> = []
+            for id in pendingDeletionIDs {
+                guard let video = library.items.first(where: { $0.id == id }) else { continue }
+                if playing.contains(id) || editing.contains(id) {
+                    keepPending.append(id)
+                    continue
+                }
+                let watchedByFollow: Bool = {
+                    guard let followID = video.followItemID, let episode = video.followEpisode,
+                          let item = FollowStore.shared.items.first(where: { $0.id == followID }) else { return false }
+                    return (item.watchedEpisodes ?? []).contains(episode)
+                }()
+                guard video.watchedAt != nil || watchedByFollow else { continue }
+                if video.watchedAt == nil { library.markWatched(id: id) }
+                deletable.insert(id)
+            }
+            pendingDeletionIDs = keepPending
+            if !deletable.isEmpty {
+                let titles = library.items.filter { deletable.contains($0.id) }.map { $0.title }
+                library.remove(ids: deletable)
+                DiagnosticsLog.write("[追更] 新集替换清理已看完占位 " + String(deletable.count) + " 集："
+                                     + titles.joined(separator: "、"))
+                changed = true
+            }
+            if pass == 0, !pendingTrimFollowIDs.isEmpty {
+                let trimIDs = pendingTrimFollowIDs
+                pendingTrimFollowIDs.removeAll()
+                for id in trimIDs { enqueueWatchedExcess(for: id) }
+                if pendingDeletionIDs.isEmpty { break }
+                continue
+            }
+            break
+        }
+        if changed { bump() }
+    }
+
+    /// App 启动后的对账：只处理库内总数超过 N 的已看完占位，不再因“已看完”直接删除
+    func startupReconcile() {
+        guard currentLibrary != nil else { return }
         guard !didStartupReconcile else { return }
         didStartupReconcile = true
-        for video in library.items {
-            guard let followID = video.followItemID, let episode = video.followEpisode,
-                  let item = FollowStore.shared.items.first(where: { $0.id == followID }),
-                  keepCount(for: item) > 0 else { continue }
-            if video.watchedAt != nil || (item.watchedEpisodes ?? []).contains(episode) {
-                if !pendingDeletionIDs.contains(video.id) { pendingDeletionIDs.append(video.id) }
-            }
-        }
-        processPendingDeletions()
         for item in FollowStore.shared.items where item.enabled && keepCount(for: item) > 0 {
+            enqueueWatchedExcess(for: item.id)
             reconcile(itemID: item.id, reason: "启动对账")
         }
+        processPendingDeletions()
         bump()
     }
 }

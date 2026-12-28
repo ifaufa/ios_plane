@@ -176,10 +176,13 @@ struct FollowListView: View {
 
             let keepN = window.keepCount(for: item)
             if keepN > 0 {
-                let unwatched = window.unwatchedItems(for: item).count
+                let managed = window.managedItems(for: item)
+                let unwatched = managed.filter { window.isUnwatched($0, item: item) }.count
+                let retainedWatched = managed.count - unwatched
                 let pending = item.pendingAutoEpisodes ?? []
                 HStack(spacing: 6) {
-                    Text("未看完 \(unwatched)/\(keepN) 集")
+                    Text("未看完 \(unwatched)/\(keepN) 集"
+                         + (retainedWatched > 0 ? " · 已看完保留 \(retainedWatched) 集" : ""))
                     if !pending.isEmpty {
                         Text("· 待下载 " + pending.prefix(3).map { "第\($0)集" }.joined(separator: "、") +
                              (pending.count > 3 ? " 等 \(pending.count) 集" : ""))
@@ -734,7 +737,7 @@ private struct KeepUnwatchedSheet: View {
                 } header: {
                     Text("保留未看完集数")
                 } footer: {
-                    Text("N 是未看完的待看集数，不是库内总集数。从观看进度往后按顺序保持接下来 N 集未看完；看完一集删除该集并自动补下下一集；未看完已满 N 时新集先挂起待下载，不下载、不自动删除未看完的集。")
+                    Text("N 是未看完的待看集数。从观看进度往后按顺序保持接下来 N 集未看完；看完的集先作为已看完占位保留、不立即删除；只有新集下载成功入库后，才按库内总数超额清理最早的已看完占位，使该剧库内总数保持 N 集。未看完已满 N 时新集先挂起待下载，不自动删除未看完的集。")
                 }
 
                 if count > 0, let item {
