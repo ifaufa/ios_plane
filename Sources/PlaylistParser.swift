@@ -56,29 +56,30 @@ enum PlaylistParser {
     static let maxPlaylistBytes = 4 * 1024 * 1024
 
     /// 拉取并解析（自动跟随 master playlist，选最高码率）
-    static func load(_ url: URL) async throws -> ParsedMediaPlaylist {
-        let text = try await fetch(url)
+    static func load(_ url: URL, context: BrowserHTTPContext? = nil) async throws -> ParsedMediaPlaylist {
+        let text = try await fetch(url, context: context)
         if text.contains("#EXT-X-STREAM-INF") {
             guard let variant = bestVariant(in: text, baseURL: url) else {
                 throw PlaylistError.notPlaylist("主列表里没有可用码率")
             }
-            let variantText = try await fetch(variant)
+            let variantText = try await fetch(variant, context: context)
             return try parseMedia(variantText, baseURL: variant, origin: url)
         }
         return try parseMedia(text, baseURL: url, origin: url)
     }
 
-    static func fetch(_ url: URL) async throws -> String {
+    static func fetch(_ url: URL, context: BrowserHTTPContext? = nil) async throws -> String {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        for (key, value) in RequestSettings.headers(for: url) {
+        for (key, value) in HTTPRequestHeaderBuilder.headers(for: url, context: context) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw PlaylistError.network("HTTP \(code)")
+                LocalNetworkDiagnostics.logFailure(url: url, statusCode: code, context: "playlist")
+                throw PlaylistError.network(LocalNetworkDiagnostics.httpStatusMessage(code))
             }
             guard data.count <= maxPlaylistBytes else {
                 throw PlaylistError.notPlaylist("播放列表过大")
@@ -89,7 +90,11 @@ enum PlaylistParser {
         } catch let error as PlaylistError {
             throw error
         } catch {
-            throw PlaylistError.network(error.localizedDescription)
+            LocalNetworkDiagnostics.logFailure(url: url, error: error, context: "playlist")
+            if LocalNetworkDiagnostics.isPrivateURL(url) {
+                LocalNetworkDiagnostics.recordLastPrivateURL(url)
+            }
+            throw PlaylistError.network(LocalNetworkDiagnostics.userMessage(for: error, url: url))
         }
     }
 

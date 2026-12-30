@@ -61,6 +61,10 @@ struct Candidate: Identifiable, Equatable {
     var isSubtitle = false
     /// 字幕语言（来自 m3u8 的 LANGUAGE 或文件名推断）
     var subtitleLanguage: String?
+    /// 发现该候选时的来源页面地址（用作 Referer）
+    var sourcePageURL: String? = nil
+    /// 浏览器检测成功时捕获的请求上下文（供下载阶段复用）
+    var httpContext: BrowserHTTPContext? = nil
 
     init(id: String, url: URL, title: String? = nil, sources: Set<Source>, firstSeenAt: Date = Date()) {
         self.id = id
@@ -142,6 +146,11 @@ struct Candidate: Identifiable, Equatable {
     var isSelectable: Bool {
         guard !addedToDownloads else { return false }
         if case .available = state { return true }
+        return false
+    }
+
+    var isUnreachable: Bool {
+        if case .unreachable = state { return true }
         return false
     }
 
@@ -484,23 +493,31 @@ final class BrowserModel: NSObject, ObservableObject {
         candidates[index].info = nil
         DiagnosticsLog.write("[候选] 地址已修改 → 重新检测 \(newURL.absoluteString)")
 
-        Task { @MainActor in
-            let result = await M3U8Inspector.inspect(newURL)
-            guard let target = self.candidates.firstIndex(where: { $0.url == newURL }) else { return }
-            switch result {
-            case .available(let info):
-                self.candidates[target].state = .available
-                self.candidates[target].info = info
-            case .invalid(let message):
-                self.candidates[target].state = .invalid(message)
-            case .unreachable(let message):
-                self.candidates[target].state = .unreachable(message)
+        let sourcePage = candidates[index].sourcePageURL ?? activeTabURL()
+        Task { [weak self] in
+            guard let self else { return }
+            let context = await self.captureHTTPContext(for: newURL, sourcePageURL: sourcePage)
+            let result = await M3U8Inspector.inspect(newURL, context: context)
+            DispatchQueue.main.async {
+                guard let target = self.candidates.firstIndex(where: { $0.url == newURL }) else { return }
+                self.candidates[target].httpContext = context
+                switch result {
+                case .available(let info):
+                    self.candidates[target].state = .available
+                    self.candidates[target].info = info
+                case .invalid(let message):
+                    self.candidates[target].state = .invalid(message)
+                case .unreachable(let message):
+                    self.candidates[target].state = .unreachable(message)
+                }
             }
         }
     }
-    func addCandidates(_ entries: [LinkParser.Entry], source: Candidate.Source, inspect: Bool) -> AddSummary {
+    func addCandidates(_ entries: [LinkParser.Entry], source: Candidate.Source, inspect: Bool,
+                       sourcePageURL: String? = nil) -> AddSummary {
         var summary = AddSummary()
         var changed = false
+        let fallbackSourcePage = sourcePageURL ?? activeTabURL()
 
         for entry in entries {
             let trimmed = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,6 +529,10 @@ final class BrowserModel: NSObject, ObservableObject {
 
                 if !candidates[index].sources.contains(source) {
                     candidates[index].sources.insert(source)
+                    changed = true
+                }
+                if candidates[index].sourcePageURL == nil, let page = fallbackSourcePage, !page.isEmpty {
+                    candidates[index].sourcePageURL = page
                     changed = true
                 }
 
@@ -526,7 +547,9 @@ final class BrowserModel: NSObject, ObservableObject {
                 continue
             }
 
-            candidates.append(Candidate(id: id, url: url, title: entry.title, sources: [source]))
+            var candidate = Candidate(id: id, url: url, title: entry.title, sources: [source])
+            candidate.sourcePageURL = fallbackSourcePage
+            candidates.append(candidate)
             summary.added += 1
             changed = true
             if inspect { startInspect(id) }
@@ -549,6 +572,13 @@ final class BrowserModel: NSObject, ObservableObject {
         }
         let index = (tabs.tabs.firstIndex { $0.id == tabs.activeID } ?? 0) + 1
         return "页签 " + String(index)
+    }
+
+    /// 当前活跃页签地址（用于候选来源 Referer）
+    private func activeTabURL() -> String? {
+        if let url = tabs.activeTab?.url?.absoluteString, !url.isEmpty { return url }
+        if let url = webView.url?.absoluteString, !url.isEmpty { return url }
+        return nil
     }
 
     /// 给还没有来源标签的候选补上当前页签
@@ -753,20 +783,31 @@ final class BrowserModel: NSObject, ObservableObject {
     var availableCount: Int { candidates.filter { $0.isSelectable }.count }
 
     /// 把已选候选交给下载队列，返回实际提交的地址
-    func submitSelected() -> [(url: URL, title: String)] {
-        var result: [(URL, String)] = []
+    func submitSelected() -> [(url: URL, title: String, httpContext: BrowserHTTPContext?)] {
+        var result: [(url: URL, title: String, httpContext: BrowserHTTPContext?)] = []
         for candidate in candidates where candidate.selected && candidate.isSelectable {
-            var target = candidate.url
-            var title = candidate.title
-            if let info = candidate.info, info.isMaster,
-               let best = info.variants.max(by: { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }),
-               let variantURL = URL(string: best.url) {
-                target = variantURL
-                if let resolution = best.resolution { title += " \(resolution)" }
-            }
-            result.append((target, title))
+            result.append(downloadPayload(for: candidate))
         }
         return result
+    }
+
+    /// 单条强制添加（仅用于 .unreachable 候选的“仍然添加”，不参与全选可用）
+    func submitForce(id: String) -> [(url: URL, title: String, httpContext: BrowserHTTPContext?)] {
+        guard let candidate = candidates.first(where: { $0.id == id }),
+              !candidate.addedToDownloads else { return [] }
+        return [downloadPayload(for: candidate)]
+    }
+
+    private func downloadPayload(for candidate: Candidate) -> (url: URL, title: String, httpContext: BrowserHTTPContext?) {
+        var target = candidate.url
+        var title = candidate.title
+        if let info = candidate.info, info.isMaster,
+           let best = info.variants.max(by: { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }),
+           let variantURL = URL(string: best.url) {
+            target = variantURL
+            if let resolution = best.resolution { title += " \(resolution)" }
+        }
+        return (url: target, title: title, httpContext: candidate.httpContext)
     }
 
     // MARK: 页面提取
@@ -860,10 +901,67 @@ final class BrowserModel: NSObject, ObservableObject {
 
     private func startInspect(_ id: String) {
         guard let candidate = candidates.first(where: { $0.id == id }) else { return }
-        Task { [weak self] in
-            let result = await M3U8Inspector.inspect(candidate.url)
-            DispatchQueue.main.async { self?.apply(result, to: id) }
+        let url = candidate.url
+        let sourcePage = candidate.sourcePageURL ?? activeTabURL()
+        if candidate.sourcePageURL == nil, let sourcePage,
+           let index = candidates.firstIndex(where: { $0.id == id }) {
+            candidates[index].sourcePageURL = sourcePage
         }
+        Task { [weak self] in
+            guard let self else { return }
+            let context = await self.captureHTTPContext(for: url, sourcePageURL: sourcePage)
+            let result = await M3U8Inspector.inspect(url, context: context)
+            DispatchQueue.main.async {
+                guard let index = self.candidates.firstIndex(where: { $0.id == id }) else { return }
+                self.candidates[index].httpContext = context
+                self.apply(result, to: id)
+            }
+        }
+    }
+
+    /// 手动重试检测某个候选（重新抓取浏览器上下文）
+    func reinspectCandidate(id: String) {
+        guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
+        candidates[index].state = .checking
+        candidates[index].info = nil
+        DiagnosticsLog.write("[候选] 手动重试检测 \(candidates[index].url.absoluteString)")
+        startInspect(id)
+    }
+
+    /// 捕获当前页签的浏览器上下文（Referer/UA/Cookies）
+    func captureHTTPContext(for url: URL, sourcePageURL: String?) async -> BrowserHTTPContext {
+        var context = BrowserHTTPContext(sourcePageURL: sourcePageURL,
+                                         userAgent: nil,
+                                         cookies: [],
+                                         capturedAt: Date().timeIntervalSince1970)
+        let customUA: String? = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume(returning: self.webView.customUserAgent)
+            }
+        }
+        if let customUA, !customUA.isEmpty {
+            context.userAgent = customUA
+        }
+        let cookieRecords: [CookieRecord] = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                let store = self.webView.configuration.websiteDataStore.httpCookieStore
+                store.getAllCookies { cookies in
+                    continuation.resume(returning: cookies.map { CookieRecord(cookie: $0) })
+                }
+            }
+        }
+        context.cookies = cookieRecords
+        if context.userAgent == nil || context.userAgent?.isEmpty == true {
+            let ua: String? = await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    self.webView.evaluateJavaScript("navigator.userAgent") { result, _ in
+                        continuation.resume(returning: result as? String)
+                    }
+                }
+            }
+            if let ua, !ua.isEmpty { context.userAgent = ua }
+        }
+        return context
     }
 
     private func apply(_ result: M3U8InspectResult, to id: String) {
@@ -1782,12 +1880,13 @@ struct WebSnifferBrowser: View {
                     CandidateSheet(model: model, library: library) { items in
                         for item in items {
                             Task {
-                                let verdict = await CodecProbe.probe(playlistURL: item.url, codecsHint: nil)
+                                let verdict = await CodecProbe.probe(playlistURL: item.url, codecsHint: nil, context: item.httpContext)
                                 DiagnosticsLog.write("[编码预检] \(item.title) \(verdict.detail) 支持=\(verdict.supported)")
                                 await MainActor.run {
                                     downloads.start(url: item.url,
                                                     title: item.title,
-                                                    codecStatus: AddDownloadView.codecStatusText(verdict))
+                                                    codecStatus: AddDownloadView.codecStatusText(verdict),
+                                                    httpContext: item.httpContext)
                                 }
                             }
                         }
@@ -2113,6 +2212,9 @@ struct CandidateRow: View {
     @Binding var candidate: Candidate
     let onToggle: () -> Void
     var onCommitURL: () -> Void = {}
+    var onRetry: () -> Void = {}
+    var onForceAdd: () -> Void = {}
+    var showRecoveryActions: Bool = false
 
     @FocusState private var urlFocused: Bool
 
@@ -2181,6 +2283,15 @@ struct CandidateRow: View {
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
+
+                if showRecoveryActions, candidate.isUnreachable, !candidate.addedToDownloads {
+                    HStack(spacing: 8) {
+                        Button("重试检测") { onRetry() }
+                        Button("仍然添加") { onForceAdd() }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
             }
         }
         .onChange(of: urlFocused) { focused in
@@ -2202,7 +2313,7 @@ struct CandidateRow: View {
 private struct CandidateSheet: View {
     @ObservedObject var model: BrowserModel
     @ObservedObject var library: VideoLibrary
-    let onAdd: ([(url: URL, title: String)]) -> Void
+    let onAdd: ([(url: URL, title: String, httpContext: BrowserHTTPContext?)]) -> Void
 
     @State private var pendingClearSource: Candidate.Source?
     @State private var showClearConfirm = false
@@ -2348,7 +2459,13 @@ private struct CandidateSheet: View {
                     } else {
                         CandidateRow(candidate: $model.candidates[index],
                                      onToggle: { model.toggle(model.candidates[index].id) },
-                                     onCommitURL: { model.commitCandidateURL(id: model.candidates[index].id) })
+                                     onCommitURL: { model.commitCandidateURL(id: model.candidates[index].id) },
+                                     onRetry: { model.reinspectCandidate(id: model.candidates[index].id) },
+                                     onForceAdd: {
+                                         let items = model.submitForce(id: model.candidates[index].id)
+                                         if !items.isEmpty { onAdd(items) }
+                                     },
+                                     showRecoveryActions: true)
                     }
                 }
             }

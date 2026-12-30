@@ -22,8 +22,9 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         UIFileSharingEnabled: true
-        NSLocalNetworkUsageDescription: 用于把本地分片视频通过 AirPlay 投屏到电视
+        NSLocalNetworkUsageDescription: 用于访问局域网内的 m3u8 视频源进行检测、下载和播放，以及把本地分片视频通过 AirPlay 投屏到电视
         NSSpeechRecognitionUsageDescription: 用于把视频里的语音转写成字幕文件（全部在设备本地完成）
         NSBonjourServices:
           - _http._tcp

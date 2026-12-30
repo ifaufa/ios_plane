@@ -143,8 +143,10 @@ struct AddDownloadView: View {
                 } label: {
                     Label("粘贴并识别", systemImage: "doc.on.clipboard")
                 }
+                .buttonStyle(.borderless)
                 Spacer()
                 Button("识别链接", action: recognize)
+                    .buttonStyle(.borderless)
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .font(.footnote)

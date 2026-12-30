@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ContentView: View {
@@ -1501,6 +1502,8 @@ struct EngineSettingsView: View {
     @State private var writeStss = (UserDefaults.standard.object(forKey: "mp4WriteStss") as? Bool) ?? true
     @State private var useDirectMuxer = (UserDefaults.standard.object(forKey: "mp4UseDirectMuxer") as? Bool) ?? true
     @State private var fastStart = (UserDefaults.standard.object(forKey: "mp4FastStart") as? Bool) ?? false
+    @State private var localNetworkCheckStatus: String?
+    @State private var localNetworkChecking = false
     @State private var autoResume = (UserDefaults.standard.object(forKey: DownloadManager.autoResumeKey) as? Bool) ?? true
     @State private var keepSegments = (UserDefaults.standard.object(forKey: "mp4KeepSegments") as? Bool) ?? true
     @State private var completionSound = (UserDefaults.standard.object(forKey: CompletionFeedback.soundKey) as? Bool) ?? true
@@ -1548,6 +1551,48 @@ struct EngineSettingsView: View {
         let outro = timing.outroLength > 0 ? "片尾 " + PlaybackStore.timeText(timing.outroLength) : "无片尾"
         let ref = timing.refDuration > 0 ? "（参考 " + PlaybackStore.timeText(timing.refDuration) + "）" : ""
         return intro + " / " + outro + ref
+    }
+
+    private func runLocalNetworkCheck() {
+        guard let url = LocalNetworkDiagnostics.lastPrivateURL, let host = url.host else {
+            localNetworkCheckStatus = "尚无局域网检测记录：请先在浏览器打开一次局域网 m3u8 后再检测"
+            return
+        }
+        localNetworkChecking = true
+        localNetworkCheckStatus = nil
+        Task {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            if let scheme = url.scheme, let hostPart = url.host {
+                request.setValue(scheme + "://" + hostPart + "/", forHTTPHeaderField: "Referer")
+            }
+            let message: String
+            do {
+                let (_, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                if (200..<300).contains(status) || status == 206 {
+                    message = "可访问 \(host)（HTTP \(status)）"
+                } else {
+                    LocalNetworkDiagnostics.logFailure(url: url, statusCode: status, context: "settingsSelfCheck")
+                    message = LocalNetworkDiagnostics.httpStatusMessage(status)
+                }
+            } catch {
+                LocalNetworkDiagnostics.logFailure(url: url, error: error, context: "settingsSelfCheck")
+                message = LocalNetworkDiagnostics.userMessage(for: error, url: url)
+            }
+            await MainActor.run {
+                self.localNetworkChecking = false
+                self.localNetworkCheckStatus = message
+            }
+        }
+    }
+
+    private func openAppSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            Task { @MainActor in
+                UIApplication.shared.open(url)
+            }
+        }
     }
 
     var body: some View {
@@ -1765,6 +1810,33 @@ struct EngineSettingsView: View {
                     Text("睡眠定时器：到点淡出并暂停。片头片尾建议：按音频能量分析（当前仅 MP4；分片请手动标记），打开视频时自动在后台给出建议。\n\n追更：可在追更列表长按某剧设置「保留未看完集数」——从观看进度往后保持接下来 N 集未看完；已看完的集先保留占位、不立即删除，待新集下载成功入库后再清理最早的已看完占位，使库内该剧保持 N 集；未看完满 N 时新集先挂起待下载，不会自动删除未看完的集。此处仅为新追更的默认值。\n\n自动生成字幕的使用前提：① 设置 → 通用 → 键盘 → 启用听写；② 首次使用需允许「语音识别」权限；③ 生成期间请保持 App 在前台；④ 端侧不可用会自动改用在线（消耗流量）。想支持更多语言：设置 → 通用 → 键盘 → 听写语言 中下载对应语言包。\n\n字幕翻译：使用系统离线翻译（需 iOS 18+），译文显示为第二行。")
                 }
                 BtSettingsSection(onRequestCloseAll: { dismiss() })
+                Section {
+                    if let url = LocalNetworkDiagnostics.lastPrivateURL {
+                        Text("最近检测地址：" + (url.host ?? url.absoluteString))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("尚无局域网检测记录：请先在浏览器打开一次局域网 m3u8 后再检测")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let status = localNetworkCheckStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(localNetworkChecking ? "检测中…" : "重新检测本地网络") {
+                        runLocalNetworkCheck()
+                    }
+                    .disabled(localNetworkChecking || LocalNetworkDiagnostics.lastPrivateURL == nil)
+                    Button("打开系统设置") {
+                        openAppSettings()
+                    }
+                } header: {
+                    Text("本地网络访问")
+                } footer: {
+                    Text("用于访问局域网内的 m3u8 视频源。开启「设置 → 隐私与安全性 → 本地网络 → PlaneM3U8」不会影响公网与 AirPlay，反而有利于局域网播放/投屏；若检测失败请确认该开关已开启，并排除 VPN/代理或 Wi-Fi 网段问题。")
+                }
                 Section {
                     if memMin <= 0 {
                         Text("尚未采样（打开一次浏览器后开始记录）")

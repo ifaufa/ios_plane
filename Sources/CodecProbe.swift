@@ -23,7 +23,7 @@ enum CodecProbe {
     // MARK: - 远程探测（下载前）
 
     /// codecsHint 来自主播放列表的 CODECS 属性；为空时再抓首段 SPS
-    static func probe(playlistURL: URL, codecsHint: String?) async -> Verdict {
+    static func probe(playlistURL: URL, codecsHint: String?, context: BrowserHTTPContext? = nil) async -> Verdict {
         if let hint = codecsHint, !hint.isEmpty {
             let lowered = hint.lowercased()
             if lowered.contains("avc1.6e") {
@@ -38,7 +38,7 @@ enum CodecProbe {
         }
 
         // 无 CODECS：拉取播放列表 → 首个分片头部 → SPS
-        guard let playlist = try? await PlaylistParser.load(playlistURL) else {
+        guard let playlist = try? await PlaylistParser.load(playlistURL, context: context) else {
             return .unknown("无法解析播放列表")
         }
         guard let first = playlist.segments.first else {
@@ -50,7 +50,8 @@ enum CodecProbe {
                                                   segmentURL: first.url,
                                                   keyURI: key.uri,
                                                   iv: key.iv,
-                                                  mediaSequence: playlist.mediaSequence) {
+                                                  mediaSequence: playlist.mediaSequence,
+                                                  context: context) {
                 return verdict
             }
             return .unknown("加密源无法预判编码")
@@ -59,7 +60,7 @@ enum CodecProbe {
         var request = URLRequest(url: first.url)
         request.timeoutInterval = 10
         request.setValue("bytes=0-524287", forHTTPHeaderField: "Range")
-        for (key, value) in RequestSettings.headers(for: first.url) {
+        for (key, value) in HTTPRequestHeaderBuilder.headers(for: first.url, context: context) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -72,10 +73,16 @@ enum CodecProbe {
             return verdict(for: profile)
         }
         // fMP4 源：init 段里的 avcC
-        if let initURL = playlist.initSegment,
-           let (initData, _) = try? await URLSession.shared.data(from: initURL),
-           let profile = videoProfile(fromAVCC: initData) {
-            return verdict(for: profile)
+        if let initURL = playlist.initSegment {
+            var initRequest = URLRequest(url: initURL)
+            initRequest.timeoutInterval = 10
+            for (key, value) in HTTPRequestHeaderBuilder.headers(for: initURL, context: context) {
+                initRequest.setValue(value, forHTTPHeaderField: key)
+            }
+            if let (initData, _) = try? await URLSession.shared.data(for: initRequest),
+               let profile = videoProfile(fromAVCC: initData) {
+                return verdict(for: profile)
+            }
         }
         return .unknown("无法识别编码（已下载片段不足以解析）")
     }
@@ -87,10 +94,11 @@ enum CodecProbe {
                                        segmentURL: URL,
                                        keyURI: URL,
                                        iv: Data?,
-                                       mediaSequence: Int) async -> Verdict? {
+                                       mediaSequence: Int,
+                                       context: BrowserHTTPContext?) async -> Verdict? {
         var keyRequest = URLRequest(url: keyURI)
         keyRequest.timeoutInterval = 8
-        for (name, value) in RequestSettings.headers(for: keyURI) {
+        for (name, value) in HTTPRequestHeaderBuilder.headers(for: keyURI, context: context) {
             keyRequest.setValue(value, forHTTPHeaderField: name)
         }
         guard let (keyData, keyResponse) = try? await URLSession.shared.data(for: keyRequest),
@@ -104,7 +112,7 @@ enum CodecProbe {
         var segmentRequest = URLRequest(url: segmentURL)
         segmentRequest.timeoutInterval = 10
         segmentRequest.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
-        for (name, value) in RequestSettings.headers(for: segmentURL) {
+        for (name, value) in HTTPRequestHeaderBuilder.headers(for: segmentURL, context: context) {
             segmentRequest.setValue(value, forHTTPHeaderField: name)
         }
         guard let (cipher, response) = try? await URLSession.shared.data(for: segmentRequest),

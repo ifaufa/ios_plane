@@ -31,6 +31,8 @@ struct SegmentJobState: Codable {
     var mixedParams: Bool? = nil
     /// 每个分片内容的 SHA-256（key = 分片索引字符串），用于重复片段广告判定
     var segmentHashes: [String: String]? = nil
+    /// 浏览器检测/下载共用的请求上下文（可选，旧状态缺失解码为 nil）
+    var httpContext: BrowserHTTPContext? = nil
 }
 
 /// 分片下载引擎：后台 URLSession + 全局 8 / 每任务 4 并发 + 断点续传
@@ -178,7 +180,7 @@ final class SegmentRunner: NSObject, ObservableObject {
     // MARK: - 对外接口
 
     /// 启动分片下载（第一次调用会拉取并解析播放列表）
-    func start(id: String, title: String, url: URL) {
+    func start(id: String, title: String, url: URL, httpContext: BrowserHTTPContext? = nil) {
         guard jobs[id] == nil else { return }
         // 关键：同步创建目录 + 占位 job（pendingParse），再异步解析播放列表。
         // 这样 DownloadManager 立刻 pause/stopAll 时一定能找到并 pause 该任务，
@@ -193,7 +195,7 @@ final class SegmentRunner: NSObject, ObservableObject {
             onFailure?(id, error.localizedDescription)
             return
         }
-        let placeholder = SegmentJobState(
+        var placeholder = SegmentJobState(
             id: id,
             title: title,
             sourceURL: url.absoluteString,
@@ -215,6 +217,7 @@ final class SegmentRunner: NSObject, ObservableObject {
             excluded: nil,
             pendingParse: true
         )
+        placeholder.httpContext = httpContext
         jobs[id] = placeholder
         dirs[id] = dir
         hashToID[Self.directoryName(for: id)] = id
@@ -223,7 +226,7 @@ final class SegmentRunner: NSObject, ObservableObject {
 
         Task { @MainActor in
             do {
-                let playlist = try await PlaylistParser.load(url)
+                let playlist = try await PlaylistParser.load(url, context: httpContext)
                 DiagnosticsLog.write("[2 结构] 段数=\(playlist.segments.count) 时长=\(String(format: "%.1f", playlist.totalDuration))s 容器=\(playlist.initSegment != nil ? "mp4" : "ts") 有MAP=\(playlist.initSegment != nil) 加密=\(playlist.key != nil) keyURI=\(playlist.key?.uri.absoluteString ?? "-") IV=\(playlist.key?.iv.map { DiagnosticsLog.hexPrefix($0, count: 16) } ?? "-")")
                 guard !playlist.isDRM else { throw PlaylistError.drmProtected }
                 // 解析期间任务可能已被移除，或已用新任务覆盖；只处理自己的占位
@@ -254,6 +257,11 @@ final class SegmentRunner: NSObject, ObservableObject {
                     excluded: nil,
                     pendingParse: false
                 )
+                if let httpContext {
+                    state.httpContext = httpContext
+                } else {
+                    state.httpContext = current.httpContext
+                }
                 state.updatedAt = Date()
                 self.jobs[id] = state
                 self.dirs[id] = dir
@@ -266,7 +274,7 @@ final class SegmentRunner: NSObject, ObservableObject {
 
                 // 有 init 段（fMP4）时先下它
                 if let initURL = playlist.initSegment {
-                    try await downloadInitSegment(url: initURL, dir: dir)
+                    try await downloadInitSegment(url: initURL, dir: dir, context: state.httpContext)
                     guard let latest = self.jobs[id], !latest.paused else { return }
                 }
                 guard let latest = self.jobs[id], !latest.paused else { return }
@@ -525,7 +533,8 @@ final class SegmentRunner: NSObject, ObservableObject {
         guard let url = URL(string: urlString) else { return }
         let taskHost = host ?? Self.host(of: urlString)
         var request = URLRequest(url: url)
-        for (key, value) in RequestSettings.headers(for: url) {
+        let context = jobs[jobId]?.httpContext
+        for (key, value) in HTTPRequestHeaderBuilder.headers(for: url, context: context) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let task = session.downloadTask(with: request)
@@ -631,23 +640,32 @@ final class SegmentRunner: NSObject, ObservableObject {
 
     // MARK: - 工具
 
-    private func downloadInitSegment(url: URL, dir: URL) async throws {
+    private func downloadInitSegment(url: URL, dir: URL, context: BrowserHTTPContext?) async throws {
         var request = URLRequest(url: url)
-        for (key, value) in RequestSettings.headers(for: url) {
+        for (key, value) in HTTPRequestHeaderBuilder.headers(for: url, context: context) {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw PlaylistError.network("init 片段下载失败")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                LocalNetworkDiagnostics.logFailure(url: url, statusCode: code, context: "init")
+                throw PlaylistError.network("init 片段下载失败（\(LocalNetworkDiagnostics.httpStatusMessage(code))）")
+            }
+            try data.write(to: dir.appendingPathComponent("init.mp4"), options: .atomic)
+        } catch let error as PlaylistError {
+            throw error
+        } catch {
+            LocalNetworkDiagnostics.logFailure(url: url, error: error, context: "init")
+            throw PlaylistError.network(LocalNetworkDiagnostics.userMessage(for: error, url: url))
         }
-        try data.write(to: dir.appendingPathComponent("init.mp4"), options: .atomic)
     }
 
     fileprivate func keyData(jobId: String) async throws -> Data? {
         guard let job = jobs[jobId], let keyURI = job.keyURI, let url = URL(string: keyURI) else { return nil }
         if let cached = keyCache[jobId] { return cached }
         var request = URLRequest(url: url)
-        for (key, value) in RequestSettings.headers(for: url) {
+        for (key, value) in HTTPRequestHeaderBuilder.headers(for: url, context: job.httpContext) {
             request.setValue(value, forHTTPHeaderField: key)
         }
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -800,6 +818,14 @@ extension SegmentRunner: URLSessionDownloadDelegate {
         let parts = description.split(separator: "#")
         guard parts.count == 2, let index = Int(parts[1]) else { return }
         let hash = String(parts[0])
+        let requestURL = task.currentRequest?.url ?? task.originalRequest?.url
+        let mappedMessage: String
+        if let requestURL {
+            LocalNetworkDiagnostics.logFailure(url: requestURL, error: error, context: "segment")
+            mappedMessage = LocalNetworkDiagnostics.userMessage(for: error, url: requestURL)
+        } else {
+            mappedMessage = error.localizedDescription
+        }
 
         Task { @MainActor in
             if (error as NSError).code == NSURLErrorCancelled {
@@ -807,7 +833,7 @@ extension SegmentRunner: URLSessionDownloadDelegate {
                 return
             }
             guard let jobId = self.hashToID[hash] else { return }
-            self.handleFailure(jobId: jobId, index: index, message: error.localizedDescription, taskId: task.taskIdentifier)
+            self.handleFailure(jobId: jobId, index: index, message: mappedMessage, taskId: task.taskIdentifier)
         }
     }
 

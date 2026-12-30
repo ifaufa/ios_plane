@@ -101,10 +101,14 @@ final class DownloadManager: NSObject, ObservableObject {
         var pausedByUser: Bool? = nil
         /// 追更自动下载来源
         var origin: DownloadOrigin? = nil
+        /// 浏览器检测/下载共用的请求上下文（可选，旧数据缺失解码为 nil）
+        var httpContext: BrowserHTTPContext? = nil
     }
 
     /// 追更自动下载来源（按任务 id 记录，完成/移出时清理）
     private var origins: [String: DownloadOrigin] = [:]
+    /// 浏览器请求上下文（按任务 id 记录，完成/移出时清理）
+    private var httpContexts: [String: BrowserHTTPContext] = [:]
 
     /// 指定追更集是否已有对应下载任务（排队/下载/暂停/失败均算）
     func hasTask(followItemID: UUID, episode: Int) -> Bool {
@@ -148,6 +152,7 @@ final class DownloadManager: NSObject, ObservableObject {
         for p in persisted {
             guard let url = URL(string: p.url) else { continue }
             if let origin = p.origin { origins[p.id] = origin }
+            if let context = p.httpContext { httpContexts[p.id] = context }
             guard !tasks.contains(where: { $0.id == p.id }) else { continue }
             addedAt[p.id] = p.addedAt
             let userPaused = p.pausedByUser ?? (p.status == "paused")
@@ -171,6 +176,9 @@ final class DownloadManager: NSObject, ObservableObject {
         // ② 分片引擎的真实进度
         let jobs = SegmentRunner.shared.restore()
         for job in jobs {
+            if let context = job.httpContext, httpContexts[job.id] == nil {
+                httpContexts[job.id] = context
+            }
             let progress = Double(job.completed.count) / Double(max(1, job.segmentURLs.count))
             if let index = tasks.firstIndex(where: { $0.id == job.id }) {
                 noteProgress(id: tasks[index].id, progress: progress)
@@ -250,7 +258,8 @@ final class DownloadManager: NSObject, ObservableObject {
                                       status: statusText, codecStatus: task.codecStatus,
                                       failure: failure, addedAt: at,
                                       pausedByUser: pausedByUserIDs.contains(task.id),
-                                      origin: origins[task.id]))
+                                      origin: origins[task.id],
+                                      httpContext: httpContexts[task.id]))
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -292,14 +301,22 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - 用户操作
 
-    func start(url: URL, title: String, codecStatus: String? = nil, origin: DownloadOrigin? = nil) {
+    func start(url: URL, title: String, codecStatus: String? = nil,
+               origin: DownloadOrigin? = nil,
+               httpContext: BrowserHTTPContext? = nil) {
         let id = url.absoluteString
         if tasks.contains(where: { $0.id == id }) {
             // 同 URL 任务已存在（例如手动补下中）：若窗口需要归属，补上来源
+            var changed = false
             if let origin, origins[id] == nil {
                 origins[id] = origin
-                persistNow()
+                changed = true
             }
+            if let httpContext, httpContexts[id] == nil {
+                httpContexts[id] = httpContext
+                changed = true
+            }
+            if changed { persistNow() }
             return
         }
 
@@ -307,6 +324,11 @@ final class DownloadManager: NSObject, ObservableObject {
             origins[id] = origin
         } else {
             origins.removeValue(forKey: id)
+        }
+        if let httpContext {
+            httpContexts[id] = httpContext
+        } else {
+            httpContexts.removeValue(forKey: id)
         }
         addedAt[id] = Date()
         pausedByUserIDs.remove(id)
@@ -505,6 +527,7 @@ final class DownloadManager: NSObject, ObservableObject {
         addedAt.removeValue(forKey: info.id)
         pausedByUserIDs.remove(info.id)
         origins.removeValue(forKey: info.id)
+        httpContexts.removeValue(forKey: info.id)
         cancelSessionTask(id: info.id)
         persistNow()
         startNextIfNeeded()
@@ -697,12 +720,12 @@ final class DownloadManager: NSObject, ObservableObject {
         DiagnosticsLog.write("[下载] 开始任务 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
 
         if useSegmentEngine {
-            SegmentRunner.shared.start(id: id, title: title, url: url)
+            SegmentRunner.shared.start(id: id, title: title, url: url, httpContext: httpContexts[id])
             persistNow()   // 开始下载属于关键状态，立即落盘
             return
         }
 
-        let asset = Self.makeAsset(url: url)
+        let asset = Self.makeAsset(url: url, httpContext: httpContexts[id])
         guard let task = session.makeAssetDownloadTask(asset: asset,
                                                        assetTitle: title,
                                                        assetArtworkData: nil,
@@ -712,8 +735,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     /// 支持 Referer/UA 等防盗链请求头（AVAssetDownloadURLSession 需要以此方式注入）
-    private static func makeAsset(url: URL) -> AVURLAsset {
-        let headers = RequestSettings.headers(for: url)
+    private static func makeAsset(url: URL, httpContext: BrowserHTTPContext? = nil) -> AVURLAsset {
+        let headers = HTTPRequestHeaderBuilder.headers(for: url, context: httpContext)
         guard !headers.isEmpty else { return AVURLAsset(url: url) }
         return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
     }
@@ -871,6 +894,7 @@ final class DownloadManager: NSObject, ObservableObject {
         addedAt.removeValue(forKey: id)
         pausedByUserIDs.remove(id)
         origins.removeValue(forKey: id)
+        httpContexts.removeValue(forKey: id)
         persistNow()
         startNextIfNeeded()
     }
