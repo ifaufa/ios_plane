@@ -128,7 +128,7 @@ struct SubtitleEditSheet: View {
             }
             .onAppear {
                 if currentCue == nil { relocate() }
-                focused = true
+                // 验证弹窗卡死问题：先不自动聚焦 TextEditor，避免弹窗出现即弹出键盘
             }
         }
         .presentationDetents([.medium, .large])
