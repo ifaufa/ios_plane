@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 编辑"当前这一句"字幕：主/次切换、文本、时间轴、合并/拆分/删除/新增
 struct SubtitleEditSheet: View {
@@ -13,7 +14,6 @@ struct SubtitleEditSheet: View {
     @State private var start: Double
     @State private var end: Double
     @State private var dirty = false
-    @FocusState private var focused: Bool
 
     init(center: SubtitleCenter,
          index: Int,
@@ -43,82 +43,87 @@ struct SubtitleEditSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Picker("作用对象", selection: $isSecondary) {
-                        Text("主字幕").tag(false)
-                        Text("次字幕").tag(true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    card {
+                        Picker("作用对象", selection: $isSecondary) {
+                            Text("主字幕").tag(false)
+                            Text("次字幕").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: isSecondary) { value in
+                            switchRole(to: value)
+                        }
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: isSecondary) { value in
-                        switchRole(to: value)
-                    }
-                }
 
-                Section {
-                    Text("第 \(index + 1)/\(total) 句")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextEditor(text: $text)
-                        .frame(minHeight: 90)
-                        .focused($focused)
-                        .onChange(of: text) { _ in dirty = true }
-                } header: {
-                    Text(isSecondary ? "编辑次字幕" : "编辑主字幕")
-                }
-
-                Section {
-                    HStack {
-                        Button("← 上一句") { move(-1) }
-                            .buttonStyle(.bordered)
-                            .disabled(index <= 0)
-                        Spacer()
-                        Button("下一句 →") { move(1) }
-                            .buttonStyle(.bordered)
-                            .disabled(index >= total - 1)
-                    }
-                } footer: {
-                    Text("切换句子会先保存当前修改，下方文本与时间会同步刷新。")
-                }
-
-                Section {
-                    timeRow(title: "起点", value: start) { start = max(0, start + $0) }
-                    timeRow(title: "终点", value: end) { end = max(0, end + $0) }
-                    HStack {
-                        Text("时长")
-                        Spacer()
-                        Text(String(format: "%.1f 秒", max(0, end - start)))
+                    card(title: isSecondary ? "编辑次字幕" : "编辑主字幕") {
+                        Text("第 \(index + 1)/\(total) 句")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                        TextEditor(text: $text)
+                            .frame(minHeight: 90)
+                            .padding(6)
+                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                            .onChange(of: text) { _ in dirty = true }
                     }
-                } header: {
-                    Text("时间轴")
-                } footer: {
-                    Text("保存时一并写入文件；终点不会超过下一句起点。")
-                }
 
-                Section {
-                    Button("与下一句合并") { mergeNext() }
-                        .disabled(index + 1 >= total)
-                    Button("按中点拆分") { split() }
-                    Button("在这句后新增一句") { insertAfter() }
-                    Button("删除这一句", role: .destructive) { deleteCurrent() }
-                        .disabled(total <= 1)
-                } header: {
-                    Text("结构")
-                }
-
-                Section {
-                    Button("保存并继续播放") {
-                        save()
-                        onFinish(true)
-                        dismiss()
+                    card(footer: "切换句子会先保存当前修改，下方文本与时间会同步刷新。") {
+                        HStack {
+                            Button("← 上一句") { move(-1) }
+                                .buttonStyle(.bordered)
+                                .disabled(index <= 0)
+                            Spacer()
+                            Button("下一句 →") { move(1) }
+                                .buttonStyle(.bordered)
+                                .disabled(index >= total - 1)
+                        }
                     }
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("还原这一句") { reload() }
-                        .foregroundStyle(.orange)
+
+                    card(title: "时间轴", footer: "保存时一并写入文件；终点不会超过下一句起点。") {
+                        timeRow(title: "起点", value: start) { start = max(0, start + $0) }
+                        timeRow(title: "终点", value: end) { end = max(0, end + $0) }
+                        HStack {
+                            Text("时长")
+                            Spacer()
+                            Text(String(format: "%.1f 秒", max(0, end - start)))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+
+                    card(title: "结构") {
+                        VStack(alignment: .leading, spacing: 0) {
+                            actionRow("与下一句合并", disabled: index + 1 >= total) { mergeNext() }
+                            Divider()
+                            actionRow("按中点拆分") { split() }
+                            Divider()
+                            actionRow("在这句后新增一句") { insertAfter() }
+                            Divider()
+                            actionRow("删除这一句", destructive: true, disabled: total <= 1) { deleteCurrent() }
+                        }
+                    }
+
+                    card {
+                        Button {
+                            save()
+                            onFinish(true)
+                            dismiss()
+                        } label: {
+                            Text("保存并继续播放")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button("还原这一句") { reload() }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 4)
+                    }
                 }
+                .padding(16)
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("编辑字幕")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -128,10 +133,54 @@ struct SubtitleEditSheet: View {
             }
             .onAppear {
                 if currentCue == nil { relocate() }
-                // 验证弹窗卡死问题：先不自动聚焦 TextEditor，避免弹窗出现即弹出键盘
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
+    }
+
+    // MARK: - 卡片布局
+
+    @ViewBuilder
+    private func card<Content: View>(title: String? = nil,
+                                     footer: String? = nil,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                Text(title)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            if let footer {
+                Text(footer)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private func actionRow(_ title: String,
+                            destructive: Bool = false,
+                            disabled: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? Color.secondary : (destructive ? Color.red : Color.accentColor))
+        .disabled(disabled)
+        .padding(.vertical, 8)
     }
 
     private func timeRow(title: String, value: Double, adjust: @escaping (Double) -> Void) -> some View {
@@ -160,7 +209,6 @@ struct SubtitleEditSheet: View {
         if dirty { save() }
         isSecondary = secondary
         relocate()
-        focused = true
     }
 
     /// 按当前播放位置在目标轨上重新定位
@@ -223,7 +271,6 @@ struct SubtitleEditSheet: View {
         if next < total {
             index = next
             reload()
-            focused = true
         }
     }
 
