@@ -33,8 +33,60 @@ enum M3U8InspectResult: Equatable {
 }
 
 enum M3U8Inspector {
-    private static let maxPlaylistBytes = PlaylistParser.maxPlaylistBytes
     private static let maxTotalWait: TimeInterval = 22
+    private static let prefixLimit = 256 * 1024
+    private static let binaryPrefixLimit = 2048
+
+    private struct PrefixResponse {
+        var http: HTTPURLResponse
+        var data: Data
+        var contentType: String
+    }
+
+    /// 限长读取响应：只读取探测所需头部，避免把大型 MP4 整段读入内存
+    private static func fetchPrefix(_ request: URLRequest) async throws -> PrefixResponse {
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        var data = Data()
+        guard (200..<300).contains(http.statusCode) || http.statusCode == 206 else {
+            return PrefixResponse(http: http, data: data, contentType: contentType)
+        }
+        let declaredLength = http.expectedContentLength
+        let explicitVideo = contentType.contains("video/") || contentType.contains("audio/")
+        let largeOctet = contentType.hasPrefix("application/octet-stream") && declaredLength > 1_000_000
+        let cap = (explicitVideo || largeOctet) ? binaryPrefixLimit : prefixLimit
+        data.reserveCapacity(min(cap, 16 * 1024))
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= cap { break }
+        }
+        return PrefixResponse(http: http, data: data, contentType: contentType)
+    }
+
+    private static func looksLikeMP4(_ data: Data) -> Bool {
+        guard data.count >= 12 else { return false }
+        let start = data.startIndex + 4
+        let signature = String(data: data[start..<(start + 4)], encoding: .ascii) ?? ""
+        return ["ftyp", "styp", "moov", "mdat", "free", "skip"].contains(signature)
+    }
+
+    private static func classify(_ probe: PrefixResponse, url: URL) -> M3U8InspectResult {
+        let headersSayHLS = probe.contentType.contains("mpegurl")
+        let headersSayVideo = probe.contentType.contains("video/mp4")
+            || probe.contentType.contains("video/quicktime")
+            || probe.contentType.contains("video/webm")
+            || probe.contentType.contains("application/mp4")
+        if headersSayVideo || (!headersSayHLS && looksLikeMP4(probe.data)) {
+            return .invalid("检测到 MP4/视频直链（当前仅支持 HLS/m3u8 下载）")
+        }
+        let text = String(data: probe.data, encoding: .utf8)
+            ?? String(data: probe.data, encoding: .isoLatin1)
+            ?? ""
+        return parse(text, baseURL: url)
+    }
 
     /// 拉取播放列表头部并解析，不下载媒体数据；context 为 nil 时保持旧的纯 RequestSettings 行为
     static func inspect(_ url: URL, context: BrowserHTTPContext? = nil) async -> M3U8InspectResult {
@@ -71,18 +123,10 @@ enum M3U8Inspector {
                 request.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
             }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    return .unreachable("没有 HTTP 响应")
-                }
+                let probe = try await fetchPrefix(request)
+                let http = probe.http
                 if (200..<300).contains(http.statusCode) || http.statusCode == 206 {
-                    guard data.count <= maxPlaylistBytes else {
-                        return .invalid("播放列表过大")
-                    }
-                    let text = String(data: data, encoding: .utf8)
-                        ?? String(data: data, encoding: .isoLatin1)
-                        ?? ""
-                    return parse(text, baseURL: url)
+                    return classify(probe, url: url)
                 }
                 lastStatus = http.statusCode
                 LocalNetworkDiagnostics.logFailure(url: url, statusCode: http.statusCode,

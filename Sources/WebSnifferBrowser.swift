@@ -172,6 +172,8 @@ final class BrowserModel: NSObject, ObservableObject {
     @Published var progress: Double = 0
     @Published var currentURL: String = ""
     @Published var pageTitle: String = ""
+    /// 检测到 MSE/blob 等无法直接下载的播放形态时的诊断提示
+    @Published var mediaHint: String?
 
     /// 兜底 WebView（无活跃页签时避免 nil）
     private let placeholderWebView = WKWebView(frame: .zero)
@@ -327,6 +329,7 @@ final class BrowserModel: NSObject, ObservableObject {
                                               injectionTime: .atDocumentEnd,
                                               forMainFrameOnly: true))
         controller.add(self, name: "sniff")
+        controller.add(self, name: "media")
         controller.add(self, name: "followPick")
         controller.add(self, name: "overlayPick")
         controller.add(self, name: "overlayRulesRequest")
@@ -383,6 +386,7 @@ final class BrowserModel: NSObject, ObservableObject {
     deinit {
         pollTimer?.invalidate()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "sniff")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "media")
         webView.stopLoading()
     }
 
@@ -410,6 +414,7 @@ final class BrowserModel: NSObject, ObservableObject {
             })();
             """, completionHandler: nil)
             view.configuration.userContentController.removeScriptMessageHandler(forName: "sniff")
+            view.configuration.userContentController.removeScriptMessageHandler(forName: "media")
             view.configuration.userContentController.removeScriptMessageHandler(forName: "adblock")
         }
         tabs.teardownAll()
@@ -437,6 +442,7 @@ final class BrowserModel: NSObject, ObservableObject {
             DispatchQueue.main.async { [weak self] in self?.onMagnetLink?(raw) }
             return
         }
+        mediaHint = nil
         // 无页签 → 自动建一个；休眠页签 → 先唤醒（保证导航目标正确）
         if tabs.activeTab == nil {
             _ = tabs.newTab(url: url)
@@ -505,6 +511,7 @@ final class BrowserModel: NSObject, ObservableObject {
                 case .available(let info):
                     self.candidates[target].state = .available
                     self.candidates[target].info = info
+                    self.mediaHint = nil
                 case .invalid(let message):
                     self.candidates[target].state = .invalid(message)
                 case .unreachable(let message):
@@ -813,23 +820,100 @@ final class BrowserModel: NSObject, ObservableObject {
     // MARK: 页面提取
 
     func extractFromPage(completion: ((AddSummary, Bool, String) -> Void)? = nil) {
-        let script = """
+        let script = #"""
         (function(){
           try {
+            var baseHref = location.href;
             var urls = {};
+            var media = {};
             function add(u){ if (u && typeof u === 'string' && u.indexOf('http') === 0) { urls[u] = 1; } }
-            var nodes = document.querySelectorAll('a[href]');
-            for (var i = 0; i < nodes.length; i++) { add(nodes[i].href); }
-            var media = document.querySelectorAll('video, source');
-            for (var j = 0; j < media.length; j++) { add(media[j].src); add(media[j].currentSrc); }
+            function addMedia(u){
+              try {
+                if (!u || typeof u !== 'string') return;
+                u = u.trim();
+                if (!u || u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return;
+                var abs = new URL(u, baseHref).href;
+                if (!(abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0)) return;
+                media[abs] = 1;
+              } catch(e){}
+            }
+            function scanJW(doc){
+              try {
+                var w = doc.defaultView;
+                if (!w || !w.jwplayer) return;
+                var jw = w.jwplayer;
+                var players = [];
+                try { var p0 = jw(); if (p0) players.push(p0); } catch(e){}
+                var seenIds = {};
+                var nodes = doc.querySelectorAll('[id]');
+                var count = 0;
+                for (var i=0; i<nodes.length && count < 8; i++) {
+                  var id = nodes[i].id || '';
+                  if (!id || seenIds[id]) continue;
+                  var low = id.toLowerCase();
+                  if (low.indexOf('player') < 0 && low.indexOf('video') < 0) continue;
+                  seenIds[id] = 1; count++;
+                  try { var p = jw(id); if (p) players.push(p); } catch(e){}
+                }
+                for (var j=0; j<players.length; j++) {
+                  var pl = players[j];
+                  try { var item = pl.getPlaylistItem && pl.getPlaylistItem(); if (item) { addMedia(item.file); var s1=item.sources||[]; for (var a=0;a<s1.length;a++) addMedia(s1[a].file || s1[a].src); } } catch(e){}
+                  try { var cfg = pl.getConfig && pl.getConfig(); if (cfg) { addMedia(cfg.file); var s2=cfg.sources||[]; for (var b=0;b<s2.length;b++) addMedia(s2[b].file || s2[b].src); } } catch(e){}
+                  try { var list = pl.getPlaylist && pl.getPlaylist(); if (list) { for (var c=0;c<list.length;c++) { addMedia(list[c].file); var s3=list[c].sources||[]; for (var d=0;d<s3.length;d++) addMedia(s3[d].file || s3[d].src); } } } catch(e){}
+                }
+              } catch(e){}
+            }
+            function scanDoc(doc, baseURL){
+              try {
+                if (baseURL) baseHref = baseURL;
+                var links = doc.querySelectorAll('a[href]');
+                for (var i=0;i<links.length;i++) {
+                  add(links[i].href);
+                  var href = links[i].getAttribute('href') || '';
+                  if (/\.(m3u8|mp4)(\?|$)/i.test(href)) addMedia(href);
+                }
+                var nodes = doc.querySelectorAll('video, source');
+                for (var j=0;j<nodes.length;j++) {
+                  var n = nodes[j];
+                  add(n.src); add(n.currentSrc);
+                  addMedia(n.currentSrc);
+                  addMedia(n.getAttribute && n.getAttribute('src'));
+                  var ds = n.getAttribute && (n.getAttribute('data-src') || n.getAttribute('data-url'));
+                  if (ds) addMedia(ds);
+                }
+                var metas = doc.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]');
+                for (var k=0;k<metas.length;k++) if (metas[k].content) addMedia(metas[k].content);
+                var scripts = doc.querySelectorAll('script:not([src])');
+                var scriptSeen = 0;
+                for (var s=0;s<scripts.length;s++) {
+                  var txt = scripts[s].textContent || '';
+                  if (!txt || txt.length > 500000) continue;
+                  var re = /["']([^"']+\.(?:m3u8|mp4)(?:\?[^"']*)?)["']/gi;
+                  var m;
+                  while ((m = re.exec(txt)) !== null && scriptSeen < 20) {
+                    addMedia(m[1]); scriptSeen++;
+                  }
+                }
+                scanJW(doc);
+                var frames = doc.querySelectorAll('iframe');
+                for (var f=0;f<frames.length;f++) {
+                  try {
+                    var fd = frames[f].contentDocument;
+                    if (fd) scanDoc(fd, frames[f].contentWindow.location.href);
+                  } catch(e){}
+                }
+              } catch(e){}
+            }
+            scanDoc(document, location.href);
+            baseHref = location.href;
             var live = window.getSelection ? String(window.getSelection()) : '';
             var cached = window.__planeSelection || '';
             // 实时选区优先级最高；点按钮时选区可能已被系统清空，回退到复制/选中时缓存的内容
             var sel = (live && live.trim().length > 0) ? live : cached;
-            return JSON.stringify({ urls: Object.keys(urls), selection: sel, usedCache: !(live && live.trim().length > 0) });
-          } catch (e) { return JSON.stringify({ urls: [], selection: '' }); }
+            return JSON.stringify({ urls: Object.keys(urls), media: Object.keys(media), selection: sel, usedCache: !(live && live.trim().length > 0) });
+          } catch (e) { return JSON.stringify({ urls: [], media: [], selection: '' }); }
         })();
-        """
+        """#
         webView.evaluateJavaScript(script) { [weak self] result, _ in
             guard let self else { return }
             guard let json = result as? String,
@@ -838,9 +922,20 @@ final class BrowserModel: NSObject, ObservableObject {
             else { completion?(AddSummary(), false, ""); return }
 
             let pageURLs = (object["urls"] as? [String] ?? []).filter { $0.lowercased().contains(".m3u8") }
+            let mediaURLs = object["media"] as? [String] ?? []
+            var seenURLs = Set<String>()
+            var candidateURLs: [String] = []
+            for raw in mediaURLs + pageURLs {
+                let lower = raw.lowercased()
+                guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { continue }
+                if seenURLs.insert(raw).inserted {
+                    candidateURLs.append(raw)
+                    if candidateURLs.count >= 60 { break }
+                }
+            }
             let selection = object["selection"] as? String ?? ""
             let usedCache = (object["usedCache"] as? Bool) ?? false
-            let pageEntries = pageURLs.map { LinkParser.Entry(title: nil, url: $0) }
+            let pageEntries = candidateURLs.map { LinkParser.Entry(title: nil, url: $0) }
             let selectionEntries = LinkParser.parse(selection).filter { $0.url.lowercased().contains(".m3u8") }
             let preview = String(selection.prefix(30))
 
@@ -971,6 +1066,7 @@ final class BrowserModel: NSObject, ObservableObject {
             candidates[index].info = info
             candidates[index].state = info.drm ? .invalid("受 DRM 保护") : .available
             if info.drm { candidates[index].selected = false }
+            mediaHint = nil
             if !info.subtitles.isEmpty {
                 let base = candidates[index].url
                 let items = info.subtitles.compactMap { sub -> (url: URL, name: String?, language: String?)? in
@@ -1043,25 +1139,253 @@ final class BrowserModel: NSObject, ObservableObject {
     })();
     """
 
-    private static let hookScript = """
+    private static let hookScript = #"""
     (function(){
       try {
-        function report(u){
+        var reportedURL = {};
+        var blobReported = false;
+        function abs(u){
+          try { return new URL(String(u), document.baseURI).href; } catch (e) { return String(u || ''); }
+        }
+        function postMedia(obj){
+          try { window.webkit.messageHandlers.media.postMessage(obj); } catch (e) {}
+        }
+        function isRequestMediaURL(u){
+          if (!u || typeof u !== 'string') return false;
+          var s = u.toLowerCase();
+          if (s.indexOf('blob:') === 0 || s.indexOf('data:') === 0) return false;
+          if (!(s.indexOf('http://') === 0 || s.indexOf('https://') === 0)) return false;
+          return /\.(m3u8|mp4)(\?|#|$)/i.test(s) || /(m3u8|playlist|manifest|hls)/i.test(s);
+        }
+        function reportURL(u, source){
           try {
-            if (u && typeof u === 'string' && u.indexOf('.m3u8') >= 0) {
-              window.webkit.messageHandlers.sniff.postMessage(u);
+            if (!u || typeof u !== 'string') return;
+            var a = abs(u);
+            if (!isRequestMediaURL(a)) return;
+            if (reportedURL[a]) return;
+            reportedURL[a] = 1;
+            postMedia({ type: 'url', url: a, source: source || 'hook', frame: location.href });
+          } catch (e) {}
+        }
+        function reportMediaAny(u, source){
+          try {
+            if (!u || typeof u !== 'string') return;
+            var a = abs(u);
+            if (!(a.indexOf('http://') === 0 || a.indexOf('https://') === 0)) return;
+            if (reportedURL[a]) return;
+            reportedURL[a] = 1;
+            postMedia({ type: 'url', url: a, source: source || 'media', frame: location.href });
+          } catch (e) {}
+        }
+        function reportBlob(u, source, mime, size){
+          if (blobReported) return;
+          blobReported = true;
+          postMedia({ type: 'blob', url: String(u || ''), source: source || 'media',
+                      mime: String(mime || ''), size: (typeof size === 'number' ? size : 0),
+                      frame: location.href });
+        }
+        function contentKind(ct){
+          ct = String(ct || '').toLowerCase();
+          if (!ct) return '';
+          if (ct.indexOf('mpegurl') >= 0) return 'hls';
+          if (ct.indexOf('video/mp4') >= 0 || ct.indexOf('video/quicktime') >= 0) return 'mp4';
+          return '';
+        }
+        function reportResponse(url, ct, source){
+          var k = contentKind(ct);
+          if (k) reportMediaAny(url, source + '-' + k);
+        }
+        function isTextLike(ct){
+          ct = String(ct || '').toLowerCase();
+          return ct === '' || /text|json|xml|plain|mpegurl/i.test(ct);
+        }
+        function peekFetchBody(resp, url){
+          try {
+            var clone = resp.clone();
+            if (!clone || !clone.body || !clone.body.getReader) return;
+            var reader = clone.body.getReader();
+            reader.read().then(function(chunk){
+              try {
+                if (chunk && chunk.value) {
+                  var bytes = chunk.value;
+                  var text = '';
+                  if (window.TextDecoder) { text = new TextDecoder('utf-8').decode(bytes.slice(0, 512)); }
+                  if (text.indexOf('#EXTM3U') >= 0) reportMediaAny(url, 'fetch-body-hls');
+                }
+              } catch (e) {}
+              try { reader.cancel(); } catch (e) {}
+            }).catch(function(){});
+          } catch (e) {}
+        }
+        // fetch hook：请求 URL 关键词 + 响应类型/正文 #EXTM3U 识别
+        if (window.fetch) {
+          var originalFetch = window.fetch;
+          window.fetch = function(input, init){
+            try {
+              var u0 = typeof input === 'string' ? input : (input && input.url);
+              reportURL(u0, 'fetch');
+            } catch (e) {}
+            var p = originalFetch.apply(this, arguments);
+            try {
+              if (p && p.then) {
+                p.then(function(resp){
+                  try {
+                    if (!resp) return;
+                    var ct = (resp.headers && resp.headers.get('content-type')) || '';
+                    var respURL = resp.url || (typeof input === 'string' ? input : (input && input.url));
+                    reportResponse(respURL, ct, 'fetch-resp');
+                    if (!contentKind(ct) && isTextLike(ct)) peekFetchBody(resp, respURL);
+                  } catch (e) {}
+                }).catch(function(){});
+              }
+            } catch (e) {}
+            return p;
+          };
+        }
+        // XHR hook：请求 URL + 响应类型/正文 #EXTM3U 识别
+        var xhrOpen = XMLHttpRequest.prototype.open;
+        var xhrSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url){
+          try {
+            this.__planeMediaURL = abs(url);
+            reportURL(url, 'xhr');
+          } catch (e) {}
+          return xhrOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(){
+          try {
+            var xhr = this;
+            if (!xhr.__planeMediaHooked) {
+              xhr.__planeMediaHooked = 1;
+              xhr.addEventListener('load', function(){
+                try {
+                  var ct = xhr.getResponseHeader('content-type') || '';
+                  var url = xhr.responseURL || xhr.__planeMediaURL || '';
+                  reportResponse(url, ct, 'xhr-resp');
+                  if (!contentKind(ct) && isTextLike(ct)) {
+                    var rt = xhr.responseType || '';
+                    if (rt === '' || rt === 'text') {
+                      var t = String(xhr.responseText || '').slice(0, 512);
+                      if (t.indexOf('#EXTM3U') >= 0) reportMediaAny(url, 'xhr-body-hls');
+                    }
+                  }
+                } catch (e) {}
+              });
+            }
+          } catch (e) {}
+          return xhrSend.apply(this, arguments);
+        };
+        // 诊断：记录 blob/MSE，不将 blob 当作可下载地址
+        try {
+          if (window.URL && URL.createObjectURL) {
+            var originalCreateObjectURL = URL.createObjectURL;
+            URL.createObjectURL = function(obj){
+              var out = originalCreateObjectURL.apply(this, arguments);
+              try {
+                var ctor = '';
+                try { ctor = (obj && obj.constructor && obj.constructor.name) || ''; } catch (e) {}
+                if (ctor === 'MediaSource' || ctor === 'ManagedMediaSource') {
+                  reportBlob(out, 'createObjectURL', ctor, 0);
+                } else if (obj && typeof obj.size === 'number') {
+                  reportBlob(out, 'createObjectURL', obj.type || '', obj.size);
+                }
+              } catch (e) {}
+              return out;
+            };
+          }
+        } catch (e) {}
+        function mediaFromNode(node){
+          try {
+            if (!node) return;
+            var u = '';
+            var tag = node.tagName || '';
+            if (tag === 'VIDEO') u = node.currentSrc || node.src || node.getAttribute('src') || '';
+            else if (tag === 'SOURCE') u = node.src || node.getAttribute('src') || '';
+            if (!u) return;
+            if (u.indexOf('blob:') === 0) { reportBlob(u, 'media-element', '', 0); return; }
+            reportMediaAny(u, 'media-element');
+          } catch (e) {}
+        }
+        function scanMedia(){
+          try {
+            var nodes = document.querySelectorAll('video, source');
+            for (var i = 0; i < nodes.length; i++) mediaFromNode(nodes[i]);
+            var metas = document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]');
+            for (var j = 0; j < metas.length; j++) {
+              if (metas[j].content) reportMediaAny(metas[j].content, 'meta');
+            }
+            try {
+              if (window.jwplayer) {
+                var jw = window.jwplayer;
+                var players = [];
+                try { var p0 = jw(); if (p0) players.push(p0); } catch (e) {}
+                var ids = ['vidPlayer'];
+                var seenIds = {};
+                var els = document.querySelectorAll('[id*="player"], [id*="video"], [id*="Player"], [id*="Video"]');
+                for (var k = 0; k < els.length && k < 8; k++) {
+                  if (els[k].id) ids.push(els[k].id);
+                }
+                for (var m = 0; m < ids.length; m++) {
+                  if (!ids[m] || seenIds[ids[m]]) continue;
+                  seenIds[ids[m]] = 1;
+                  try { var p = jw(ids[m]); if (p) players.push(p); } catch (e) {}
+                }
+                for (var n = 0; n < players.length; n++) {
+                  var pl = players[n];
+                  try {
+                    var item = pl.getPlaylistItem && pl.getPlaylistItem();
+                    if (item) {
+                      reportMediaAny(item.file, 'jwplayer');
+                      var srcs = item.sources || [];
+                      for (var a = 0; a < srcs.length; a++) reportMediaAny(srcs[a].file || srcs[a].src, 'jwplayer-source');
+                    }
+                  } catch (e) {}
+                  try {
+                    var cfg = pl.getConfig && pl.getConfig();
+                    if (cfg) {
+                      reportMediaAny(cfg.file, 'jwplayer-config');
+                      var cs = cfg.sources || [];
+                      for (var b = 0; b < cs.length; b++) reportMediaAny(cs[b].file || cs[b].src, 'jwplayer-config-source');
+                    }
+                  } catch (e) {}
+                  try {
+                    var list = pl.getPlaylist && pl.getPlaylist();
+                    if (list) {
+                      for (var c = 0; c < list.length; c++) {
+                        reportMediaAny(list[c].file, 'jwplayer-playlist');
+                        var ss = list[c].sources || [];
+                        for (var d = 0; d < ss.length; d++) reportMediaAny(ss[d].file || ss[d].src, 'jwplayer-playlist-source');
+                      }
+                    }
+                  } catch (e) {}
+                }
+              }
+            } catch (e) {}
+          } catch (e) {}
+        }
+        function scanPerformance(){
+          try {
+            if (!window.performance || !performance.getEntriesByType) return;
+            var entries = performance.getEntriesByType('resource');
+            for (var i = 0; i < entries.length; i++) {
+              var e = entries[i];
+              var u = e && e.name;
+              if (!u) continue;
+              var s = u.toLowerCase();
+              if (/\.(m3u8)(\?|#|$)/i.test(s) || /(m3u8|playlist|manifest|hls)/i.test(s)) {
+                reportURL(u, 'performance');
+              } else if (/\.mp4(\?|#|$)/i.test(s) && e.initiatorType === 'video') {
+                reportMediaAny(u, 'performance-video');
+              }
             }
           } catch (e) {}
         }
-        var open = XMLHttpRequest.prototype.open;
-        XMLHttpRequest.prototype.open = function(method, url){ report(url); return open.apply(this, arguments); };
-        if (window.fetch) {
-          var originalFetch = window.fetch;
-          window.fetch = function(input){
-            try { report(typeof input === 'string' ? input : (input && input.url)); } catch (e) {}
-            return originalFetch.apply(this, arguments);
-          };
+        function scanAll(){
+          try { if (document.hidden) return; } catch (e) {}
+          scanMedia();
+          scanPerformance();
         }
+        try { setInterval(scanAll, 2000); } catch (e) {}
         // 缓存选区 / 复制内容：点按钮时选区常被系统清空，这里提前留一份
         try {
           document.addEventListener('selectionchange', function(){
@@ -1088,7 +1412,7 @@ final class BrowserModel: NSObject, ObservableObject {
         };
       } catch (e) {}
     })();
-    """
+    """#
 }
 
 extension BrowserModel: WKUIDelegate {
@@ -1214,18 +1538,62 @@ extension BrowserModel: WKScriptMessageHandler {
             }
             return
         }
+        if message.name == "media" {
+            handleMediaMessage(message)
+            return
+        }
         guard message.name == "sniff", let url = message.body as? String else { return }
+        let frameURL = message.frameInfo.request.url?.absoluteString
         DispatchQueue.main.async {
             if Self.isSubtitleURL(url) {
                 if let parsed = URL(string: url) {
                     self.addSubtitleCandidates([(parsed, nil, nil)], source: .network)
                 }
             } else {
-                self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true)
+                self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true,
+                                   sourcePageURL: frameURL ?? self.activeTabURL())
                 let tabTitle = self.tabs.activeTab?.title
                 for index in self.candidates.indices where self.candidates[index].sourceTabTitle == nil {
                     self.candidates[index].sourceTabTitle = tabTitle
                 }
+            }
+        }
+    }
+
+    private func handleMediaMessage(_ message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+        let type = (body["type"] as? String) ?? ""
+        let frameFromBody = body["frame"] as? String
+        let frameURL = message.frameInfo.request.url?.absoluteString ?? frameFromBody
+        if type == "blob" {
+            let mime = (body["mime"] as? String) ?? ""
+            let size = (body["size"] as? NSNumber)?.int64Value ?? 0
+            let source = (body["source"] as? String) ?? "media"
+            DiagnosticsLog.write("[浏览器] 检测到 MSE/blob 播放 source=\(source) mime=\(mime) size=\(size) frame=\((frameURL ?? "-").prefix(160))")
+            DispatchQueue.main.async {
+                if self.mediaHint == nil {
+                    if mime.contains("MediaSource") {
+                        self.mediaHint = "检测到 MSE/blob 播放，尚未捕获 HLS 列表地址；请先播放几秒再点「提取」或重试"
+                    } else {
+                        self.mediaHint = "检测到 blob 媒体播放，暂时无法直接下载 blob 地址；正在尝试捕获底层媒体请求"
+                    }
+                }
+            }
+            return
+        }
+        guard type == "url",
+              let raw = body["url"] as? String,
+              let url = URL(string: raw),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        let source = (body["source"] as? String) ?? "media"
+        DiagnosticsLog.write("[浏览器] 媒体候选来源=\(source) url=\(raw.prefix(160)) frame=\((frameURL ?? "-").prefix(160))")
+        DispatchQueue.main.async {
+            let sourcePage = frameURL ?? self.activeTabURL()
+            self.addCandidates([LinkParser.Entry(title: nil, url: raw)], source: .network, inspect: true,
+                               sourcePageURL: sourcePage)
+            let tabTitle = self.tabs.activeTab?.title
+            for index in self.candidates.indices where self.candidates[index].sourceTabTitle == nil {
+                self.candidates[index].sourceTabTitle = tabTitle
             }
         }
     }
@@ -2431,6 +2799,11 @@ private struct CandidateSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if let hint = model.mediaHint {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if model.candidates.isEmpty {
                     Text("暂未发现视频，试试播放页面里的视频后再看。")
                         .foregroundStyle(.secondary)
