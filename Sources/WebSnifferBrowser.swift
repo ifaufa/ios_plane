@@ -542,7 +542,7 @@ final class BrowserModel: NSObject, ObservableObject {
             let trimmed = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
             let id = url.absoluteString
-            let mediaKey = Self.normalizedMediaKey(url)
+            let mediaKey = DownloadSourceInfo.mediaKey(for: url)
 
             if let index = candidates.firstIndex(where: { $0.id == id }) {
                 summary.duplicated += 1

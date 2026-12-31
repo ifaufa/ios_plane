@@ -446,7 +446,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard self.tasks.contains(where: { $0.id == id }) else { return }
             if let result {
                 DiagnosticsLog.write("[续传刷新] 自动获取到新链接，开始刷新续传")
-                let ok = await self.refreshTaskSource(id: id, newURL: result.url, newContext: result.context)
+                let ok = await self.refreshTaskSource(id: id, newURL: result.0, newContext: result.1)
                 if !ok { self.startNextIfNeeded() }
             } else {
                 self.update(id) {
@@ -1059,7 +1059,7 @@ final class DownloadManager: NSObject, ObservableObject {
         httpContexts.removeValue(forKey: id)
         sourceInfos.removeValue(forKey: id)
         autoRefreshInFlight.remove(id)
-        autoRefreshLastAttempt.remove(id)
+        autoRefreshLastAttempt.removeValue(forKey: id)
         persistNow()
         startNextIfNeeded()
     }
