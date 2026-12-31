@@ -103,12 +103,20 @@ final class DownloadManager: NSObject, ObservableObject {
         var origin: DownloadOrigin? = nil
         /// 浏览器检测/下载共用的请求上下文（可选，旧数据缺失解码为 nil）
         var httpContext: BrowserHTTPContext? = nil
+        /// 可刷新来源描述（可选，旧数据缺失解码为 nil）
+        var sourceInfo: DownloadSourceInfo? = nil
     }
 
     /// 追更自动下载来源（按任务 id 记录，完成/移出时清理）
     private var origins: [String: DownloadOrigin] = [:]
     /// 浏览器请求上下文（按任务 id 记录，完成/移出时清理）
     private var httpContexts: [String: BrowserHTTPContext] = [:]
+    /// 来源描述（按任务 id 记录，用于签名过期刷新）
+    private var sourceInfos: [String: DownloadSourceInfo] = [:]
+    /// 自动刷新链接中的任务
+    private var autoRefreshInFlight: Set<String> = []
+    /// 上次自动刷新时间（避免短时间循环刷新）
+    private var autoRefreshLastAttempt: [String: Date] = [:]
 
     /// 指定追更集是否已有对应下载任务（排队/下载/暂停/失败均算）
     func hasTask(followItemID: UUID, episode: Int) -> Bool {
@@ -153,6 +161,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard let url = URL(string: p.url) else { continue }
             if let origin = p.origin { origins[p.id] = origin }
             if let context = p.httpContext { httpContexts[p.id] = context }
+            if let info = p.sourceInfo { sourceInfos[p.id] = info }
             guard !tasks.contains(where: { $0.id == p.id }) else { continue }
             addedAt[p.id] = p.addedAt
             let userPaused = p.pausedByUser ?? (p.status == "paused")
@@ -178,6 +187,9 @@ final class DownloadManager: NSObject, ObservableObject {
         for job in jobs {
             if let context = job.httpContext, httpContexts[job.id] == nil {
                 httpContexts[job.id] = context
+            }
+            if let info = job.sourceInfo, sourceInfos[job.id] == nil {
+                sourceInfos[job.id] = info
             }
             let progress = Double(job.completed.count) / Double(max(1, job.segmentURLs.count))
             if let index = tasks.firstIndex(where: { $0.id == job.id }) {
@@ -259,7 +271,8 @@ final class DownloadManager: NSObject, ObservableObject {
                                       failure: failure, addedAt: at,
                                       pausedByUser: pausedByUserIDs.contains(task.id),
                                       origin: origins[task.id],
-                                      httpContext: httpContexts[task.id]))
+                                      httpContext: httpContexts[task.id],
+                                      sourceInfo: sourceInfos[task.id]))
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -303,8 +316,10 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func start(url: URL, title: String, codecStatus: String? = nil,
                origin: DownloadOrigin? = nil,
-               httpContext: BrowserHTTPContext? = nil) {
+               httpContext: BrowserHTTPContext? = nil,
+               sourceInfo: DownloadSourceInfo? = nil) {
         let id = url.absoluteString
+        let newInfo = sourceInfo ?? DownloadSourceInfo.make(url: url, context: httpContext)
         if tasks.contains(where: { $0.id == id }) {
             // 同 URL 任务已存在（例如手动补下中）：若窗口需要归属，补上来源
             var changed = false
@@ -316,7 +331,27 @@ final class DownloadManager: NSObject, ObservableObject {
                 httpContexts[id] = httpContext
                 changed = true
             }
+            if sourceInfos[id] == nil, newInfo.pageKey != nil || newInfo.mediaKey != nil {
+                sourceInfos[id] = newInfo
+                changed = true
+            }
             if changed { persistNow() }
+            return
+        }
+
+        // 同页面/同媒体路径的新签名链接：若旧任务处于失败/暂停，刷新旧任务续传而非新建
+        if let matched = matchingRefreshTarget(excluding: id, info: newInfo) {
+            if let httpContext { httpContexts[matched.id] = httpContext }
+            sourceInfos[matched.id] = mergedSourceInfo(old: sourceInfos[matched.id], new: newInfo)
+            DiagnosticsLog.write("[下载] 新链接匹配到未完成任务，刷新续传：" + matched.title)
+            update(matched.id) {
+                if case .failed = $0.status {
+                    $0.status = .failed("链接已更新，正在刷新续传…")
+                }
+            }
+            Task { @MainActor in
+                _ = await self.refreshTaskSource(id: matched.id, newURL: url, newContext: httpContext)
+            }
             return
         }
 
@@ -330,6 +365,7 @@ final class DownloadManager: NSObject, ObservableObject {
         } else {
             httpContexts.removeValue(forKey: id)
         }
+        sourceInfos[id] = newInfo
         addedAt[id] = Date()
         pausedByUserIDs.remove(id)
         if activeCount < maxConcurrent {
@@ -342,6 +378,123 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         // 关键：添加即落盘，避免"加了任务还没开始就重启"导致任务消失
         persistNow()
+    }
+
+    // MARK: - 来源刷新（签名过期）
+
+    private func mergedSourceInfo(old: DownloadSourceInfo?, new: DownloadSourceInfo) -> DownloadSourceInfo {
+        var result = new
+        if result.pageKey == nil { result.pageKey = old?.pageKey }
+        if result.pageURL == nil { result.pageURL = old?.pageURL }
+        if result.topPageURL == nil { result.topPageURL = old?.topPageURL }
+        if result.mediaKey == nil { result.mediaKey = old?.mediaKey }
+        return result
+    }
+
+    private func matchingRefreshTarget(excluding id: String, info: DownloadSourceInfo) -> DownloadTaskInfo? {
+        guard let newPage = info.pageKey else { return nil }
+        return tasks.first { task in
+            guard task.id != id else { return false }
+            switch task.status {
+            case .failed, .paused: break
+            default: return false
+            }
+            guard let old = sourceInfos[task.id], old.pageKey == newPage else { return false }
+            if let oldMedia = old.mediaKey, let newMedia = info.mediaKey, oldMedia != newMedia {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func isExpiryMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("http 401") || lower.contains("http 403")
+            || lower.contains("http 404") || lower.contains("http 410")
+            || lower.contains("过期") || lower.contains("expired")
+            || lower.contains("forbidden") || lower.contains("签名")
+    }
+
+    private func shouldAttemptAutoRefresh(id: String, message: String) -> Bool {
+        guard useSegmentEngine else { return false }
+        guard !autoRefreshInFlight.contains(id) else { return false }
+        guard Self.isExpiryMessage(message) else { return false }
+        guard let info = sourceInfos[id],
+              let page = info.topPageURL ?? info.pageURL, !page.isEmpty,
+              URL(string: page) != nil else { return false }
+        if let last = autoRefreshLastAttempt[id], Date().timeIntervalSince(last) < 30 { return false }
+        return true
+    }
+
+    private func attemptAutoRefresh(id: String) {
+        guard let task = tasks.first(where: { $0.id == id }),
+              let info = sourceInfos[id],
+              let pageString = info.topPageURL ?? info.pageURL,
+              let pageURL = URL(string: pageString) else { return }
+        autoRefreshInFlight.insert(id)
+        autoRefreshLastAttempt[id] = Date()
+        update(id) {
+            if case .failed = $0.status {
+                $0.status = .failed("链接可能已过期，正在刷新链接…")
+            }
+        }
+        DiagnosticsLog.write("[续传刷新] 检测到链接可能过期，尝试自动刷新源：" + task.title)
+        let context = httpContexts[id]
+        Task { @MainActor in
+            let result = await MediaSourceRefresher.refresh(pageURL: pageURL, context: context)
+            self.autoRefreshInFlight.remove(id)
+            guard self.tasks.contains(where: { $0.id == id }) else { return }
+            if let result {
+                DiagnosticsLog.write("[续传刷新] 自动获取到新链接，开始刷新续传")
+                let ok = await self.refreshTaskSource(id: id, newURL: result.url, newContext: result.context)
+                if !ok { self.startNextIfNeeded() }
+            } else {
+                self.update(id) {
+                    $0.status = .failed("链接已过期，自动刷新链接失败；请在浏览器重新打开原页面提取新链接")
+                }
+                self.persistNow()
+                self.startNextIfNeeded()
+                DiagnosticsLog.write("[续传刷新] 自动刷新失败：" + task.title)
+            }
+        }
+    }
+
+    /// 刷新已有任务链接：有分片状态时保留已完成分片；无状态时用新链接重新开始
+    @discardableResult
+    private func refreshTaskSource(id: String, newURL: URL, newContext: BrowserHTTPContext?) async -> Bool {
+        guard let task = tasks.first(where: { $0.id == id }) else { return false }
+        let newInfo = DownloadSourceInfo.make(url: newURL, context: newContext)
+        if let newContext { httpContexts[id] = newContext }
+        sourceInfos[id] = mergedSourceInfo(old: sourceInfos[id], new: newInfo)
+        autoRefreshLastAttempt[id] = Date()
+        let hasState = SegmentRunner.shared.state(of: id) != nil
+        do {
+            if hasState {
+                try await SegmentRunner.shared.refreshSource(id: id, playlistURL: newURL,
+                                                              httpContext: newContext,
+                                                              sourceInfo: sourceInfos[id])
+                if let state = SegmentRunner.shared.state(of: id), !state.segmentURLs.isEmpty {
+                    noteProgress(id: id, progress: Double(state.completed.count) / Double(state.segmentURLs.count))
+                }
+            } else {
+                if !useSegmentEngine {
+                    throw PlaylistError.network("系统引擎任务不支持刷新链接，请切换为分片引擎")
+                }
+                SegmentRunner.shared.start(id: id, title: task.title, url: newURL,
+                                           httpContext: newContext,
+                                           sourceInfo: sourceInfos[id])
+            }
+            update(id) { $0.status = .downloading; $0.stalled = false }
+            pausedByUserIDs.remove(id)
+            persistNow()
+            DiagnosticsLog.write("[续传刷新] 任务已恢复下载：" + task.title)
+            return true
+        } catch {
+            update(id) { $0.status = .failed("刷新链接失败：\(error.localizedDescription)") }
+            persistNow()
+            DiagnosticsLog.write("[续传刷新] 刷新失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     // MARK: - 全部开始 / 全部停止
@@ -528,6 +681,9 @@ final class DownloadManager: NSObject, ObservableObject {
         pausedByUserIDs.remove(info.id)
         origins.removeValue(forKey: info.id)
         httpContexts.removeValue(forKey: info.id)
+        sourceInfos.removeValue(forKey: info.id)
+        autoRefreshInFlight.remove(info.id)
+        autoRefreshLastAttempt.removeValue(forKey: info.id)
         cancelSessionTask(id: info.id)
         persistNow()
         startNextIfNeeded()
@@ -542,7 +698,11 @@ final class DownloadManager: NSObject, ObservableObject {
         SegmentRunner.shared.onFailure = { [weak self] id, message in
             guard let self else { return }
             self.update(id) { $0.status = .failed(message); $0.stalled = false }
-            self.startNextIfNeeded()
+            if self.shouldAttemptAutoRefresh(id: id, message: message) {
+                self.attemptAutoRefresh(id: id)
+            } else {
+                self.startNextIfNeeded()
+            }
         }
         SegmentRunner.shared.onAllSegmentsDownloaded = { [weak self] id, playlistURL in
             guard let self else { return }
@@ -720,7 +880,9 @@ final class DownloadManager: NSObject, ObservableObject {
         DiagnosticsLog.write("[下载] 开始任务 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
 
         if useSegmentEngine {
-            SegmentRunner.shared.start(id: id, title: title, url: url, httpContext: httpContexts[id])
+            SegmentRunner.shared.start(id: id, title: title, url: url,
+                                       httpContext: httpContexts[id],
+                                       sourceInfo: sourceInfos[id])
             persistNow()   // 开始下载属于关键状态，立即落盘
             return
         }
@@ -895,6 +1057,9 @@ final class DownloadManager: NSObject, ObservableObject {
         pausedByUserIDs.remove(id)
         origins.removeValue(forKey: id)
         httpContexts.removeValue(forKey: id)
+        sourceInfos.removeValue(forKey: id)
+        autoRefreshInFlight.remove(id)
+        autoRefreshLastAttempt.remove(id)
         persistNow()
         startNextIfNeeded()
     }

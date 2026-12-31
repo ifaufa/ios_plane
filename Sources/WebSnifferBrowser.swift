@@ -65,6 +65,14 @@ struct Candidate: Identifiable, Equatable {
     var sourcePageURL: String? = nil
     /// 浏览器检测成功时捕获的请求上下文（供下载阶段复用）
     var httpContext: BrowserHTTPContext? = nil
+    /// 自动发现但尚未验证可用（HLS）的候选默认折叠
+    var isAutoHidden: Bool = false
+    /// 归一化媒体路径（host+path，忽略签名 query），用于自动候选去重
+    var mediaKey: String? = nil
+    /// 自动发现来源（jwplayer/media-element/performance 等）
+    var discoverySource: String? = nil
+    /// 来源优先级（越大越可信）
+    var sourcePriority: Int = 0
 
     init(id: String, url: URL, title: String? = nil, sources: Set<Source>, firstSeenAt: Date = Date()) {
         self.id = id
@@ -511,6 +519,7 @@ final class BrowserModel: NSObject, ObservableObject {
                 case .available(let info):
                     self.candidates[target].state = .available
                     self.candidates[target].info = info
+                    self.candidates[target].isAutoHidden = false
                     self.mediaHint = nil
                 case .invalid(let message):
                     self.candidates[target].state = .invalid(message)
@@ -521,7 +530,10 @@ final class BrowserModel: NSObject, ObservableObject {
         }
     }
     func addCandidates(_ entries: [LinkParser.Entry], source: Candidate.Source, inspect: Bool,
-                       sourcePageURL: String? = nil) -> AddSummary {
+                       sourcePageURL: String? = nil,
+                       silent: Bool = false,
+                       priority: Int = 0,
+                       sourceTag: String? = nil) -> AddSummary {
         var summary = AddSummary()
         var changed = false
         let fallbackSourcePage = sourcePageURL ?? activeTabURL()
@@ -530,6 +542,7 @@ final class BrowserModel: NSObject, ObservableObject {
             let trimmed = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { continue }
             let id = url.absoluteString
+            let mediaKey = Self.normalizedMediaKey(url)
 
             if let index = candidates.firstIndex(where: { $0.id == id }) {
                 summary.duplicated += 1
@@ -540,6 +553,10 @@ final class BrowserModel: NSObject, ObservableObject {
                 }
                 if candidates[index].sourcePageURL == nil, let page = fallbackSourcePage, !page.isEmpty {
                     candidates[index].sourcePageURL = page
+                    changed = true
+                }
+                if !silent, candidates[index].isAutoHidden {
+                    candidates[index].isAutoHidden = false
                     changed = true
                 }
 
@@ -554,8 +571,18 @@ final class BrowserModel: NSObject, ObservableObject {
                 continue
             }
 
+            if silent, let key = mediaKey,
+               candidates.contains(where: { $0.mediaKey == key && $0.sources.contains(.network) }) {
+                summary.duplicated += 1
+                continue
+            }
+
             var candidate = Candidate(id: id, url: url, title: entry.title, sources: [source])
             candidate.sourcePageURL = fallbackSourcePage
+            candidate.isAutoHidden = silent
+            candidate.mediaKey = mediaKey
+            candidate.discoverySource = sourceTag
+            candidate.sourcePriority = priority
             candidates.append(candidate)
             summary.added += 1
             changed = true
@@ -586,6 +613,22 @@ final class BrowserModel: NSObject, ObservableObject {
         if let url = tabs.activeTab?.url?.absoluteString, !url.isEmpty { return url }
         if let url = webView.url?.absoluteString, !url.isEmpty { return url }
         return nil
+    }
+
+    /// 自动候选来源优先级（JWPlayer/媒体元素优先于普通网络资源）
+    static func discoveryPriority(_ source: String) -> Int {
+        if source == "jwplayer" || source == "jwplayer-config" || source == "jwplayer-playlist" {
+            return 100
+        }
+        if source.hasPrefix("jwplayer") { return 95 }
+        if source == "media-element" { return 80 }
+        if source == "meta" { return 60 }
+        if source.hasPrefix("fetch-resp") || source.hasPrefix("xhr-resp") || source.contains("body-hls") {
+            return 50
+        }
+        if source == "performance-video" { return 30 }
+        if source == "performance" { return 20 }
+        return 15
     }
 
     /// 给还没有来源标签的候选补上当前页签
@@ -1046,6 +1089,13 @@ final class BrowserModel: NSObject, ObservableObject {
             }
         }
         context.cookies = cookieRecords
+        let topURL: String? = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                let value = self.tabs.activeTab?.url?.absoluteString
+                continuation.resume(returning: (value?.isEmpty == false) ? value : nil)
+            }
+        }
+        context.topPageURL = topURL ?? sourcePageURL
         if context.userAgent == nil || context.userAgent?.isEmpty == true {
             let ua: String? = await withCheckedContinuation { continuation in
                 DispatchQueue.main.async {
@@ -1065,6 +1115,7 @@ final class BrowserModel: NSObject, ObservableObject {
         case .available(let info):
             candidates[index].info = info
             candidates[index].state = info.drm ? .invalid("受 DRM 保护") : .available
+            candidates[index].isAutoHidden = false
             if info.drm { candidates[index].selected = false }
             mediaHint = nil
             if !info.subtitles.isEmpty {
@@ -1139,7 +1190,7 @@ final class BrowserModel: NSObject, ObservableObject {
     })();
     """
 
-    private static let hookScript = #"""
+    static let hookScript = #"""
     (function(){
       try {
         var reportedURL = {};
@@ -1386,6 +1437,7 @@ final class BrowserModel: NSObject, ObservableObject {
           scanPerformance();
         }
         try { setInterval(scanAll, 2000); } catch (e) {}
+        try { window.__planeScanMedia = scanAll; } catch (e) {}
         // 缓存选区 / 复制内容：点按钮时选区常被系统清空，这里提前留一份
         try {
           document.addEventListener('selectionchange', function(){
@@ -1550,8 +1602,9 @@ extension BrowserModel: WKScriptMessageHandler {
                     self.addSubtitleCandidates([(parsed, nil, nil)], source: .network)
                 }
             } else {
+                let sourcePage = frameURL ?? self.activeTabURL()
                 self.addCandidates([LinkParser.Entry(title: nil, url: url)], source: .network, inspect: true,
-                                   sourcePageURL: frameURL ?? self.activeTabURL())
+                                   sourcePageURL: sourcePage, silent: true, priority: 40, sourceTag: "sniff")
                 let tabTitle = self.tabs.activeTab?.title
                 for index in self.candidates.indices where self.candidates[index].sourceTabTitle == nil {
                     self.candidates[index].sourceTabTitle = tabTitle
@@ -1589,8 +1642,9 @@ extension BrowserModel: WKScriptMessageHandler {
         DiagnosticsLog.write("[浏览器] 媒体候选来源=\(source) url=\(raw.prefix(160)) frame=\((frameURL ?? "-").prefix(160))")
         DispatchQueue.main.async {
             let sourcePage = frameURL ?? self.activeTabURL()
+            let priority = Self.discoveryPriority(source)
             self.addCandidates([LinkParser.Entry(title: nil, url: raw)], source: .network, inspect: true,
-                               sourcePageURL: sourcePage)
+                               sourcePageURL: sourcePage, silent: true, priority: priority, sourceTag: source)
             let tabTitle = self.tabs.activeTab?.title
             for index in self.candidates.indices where self.candidates[index].sourceTabTitle == nil {
                 self.candidates[index].sourceTabTitle = tabTitle
@@ -2688,6 +2742,7 @@ private struct CandidateSheet: View {
     /// 类型筛选：0 全部 / 1 视频 / 2 字幕
     @State private var typeFilter = 0
     @State private var tabFilter = ""
+    @State private var showOtherCandidates = false
     @State private var sheetKind: SheetKind?
 
     enum SheetKind: Identifiable {
@@ -2741,7 +2796,7 @@ private struct CandidateSheet: View {
             : "全选（当前 \(total) 条）"
     }
 
-    private var visibleIndices: [Int] {
+    private var filteredIndices: [Int] {
         model.candidates.indices.filter { index in
             let candidate = model.candidates[index]
             if !tabFilter.isEmpty, (candidate.sourceTabTitle ?? "") != tabFilter {
@@ -2753,6 +2808,16 @@ private struct CandidateSheet: View {
             default: return true
             }
         }
+    }
+
+    private var visibleIndices: [Int] {
+        filteredIndices.filter { index in
+            showOtherCandidates || !model.candidates[index].isAutoHidden
+        }
+    }
+
+    private var hiddenCandidateCount: Int {
+        filteredIndices.filter { model.candidates[$0].isAutoHidden }.count
     }
 
     @ViewBuilder
@@ -2807,6 +2872,9 @@ private struct CandidateSheet: View {
                 if model.candidates.isEmpty {
                     Text("暂未发现视频，试试播放页面里的视频后再看。")
                         .foregroundStyle(.secondary)
+                } else if visibleIndices.isEmpty {
+                    Text("正在检测视频地址…")
+                        .foregroundStyle(.secondary)
                 }
                 Section {
                     Picker("类型", selection: $typeFilter) {
@@ -2839,6 +2907,19 @@ private struct CandidateSheet: View {
                                          if !items.isEmpty { onAdd(items) }
                                      },
                                      showRecoveryActions: true)
+                    }
+                }
+                if hiddenCandidateCount > 0 {
+                    Section {
+                        Button(showOtherCandidates
+                               ? "收起其他媒体（\(hiddenCandidateCount) 条）"
+                               : "显示其他媒体/未验证（\(hiddenCandidateCount) 条）") {
+                            showOtherCandidates.toggle()
+                        }
+                        .font(.footnote)
+                        .buttonStyle(.borderless)
+                    } footer: {
+                        Text("自动发现的备选、未验证或非 HLS 链接默认折叠；展开后可查看或重试。")
                     }
                 }
             }

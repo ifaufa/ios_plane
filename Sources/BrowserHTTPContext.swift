@@ -53,15 +53,19 @@ struct BrowserHTTPContext: Codable, Equatable {
     var userAgent: String?
     var cookies: [CookieRecord] = []
     var capturedAt: Double?
+    /// 顶层页面地址（iframe 场景下用于刷新源时重新加载宿主页）
+    var topPageURL: String?
 
     init(sourcePageURL: String? = nil,
          userAgent: String? = nil,
          cookies: [CookieRecord] = [],
-         capturedAt: Double? = nil) {
+         capturedAt: Double? = nil,
+         topPageURL: String? = nil) {
         self.sourcePageURL = sourcePageURL
         self.userAgent = userAgent
         self.cookies = cookies
         self.capturedAt = capturedAt
+        self.topPageURL = topPageURL
     }
 
     /// 合并 RequestSettings 与浏览器上下文；RequestSettings 中已显式配置的 Referer/UA 优先
@@ -106,5 +110,40 @@ enum HTTPRequestHeaderBuilder {
         let base = RequestSettings.headers(for: url)
         guard let context else { return base }
         return context.headers(for: url, requestSettings: base)
+    }
+}
+
+/// 下载任务的可持久化来源描述（用于同视频新签名链接匹配、过期后刷新源）
+struct DownloadSourceInfo: Codable, Equatable {
+    var pageKey: String?
+    var pageURL: String?
+    var topPageURL: String?
+    var mediaKey: String?
+
+    static func normalizedKey(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(), !host.isEmpty else { return nil }
+        var result = scheme + "://" + host
+        if let port = components.port { result += ":" + String(port) }
+        var path = components.path
+        if path.isEmpty { path = "/" }
+        if path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        result += path
+        return result
+    }
+
+    static func mediaKey(for url: URL) -> String? {
+        normalizedKey(url.absoluteString)
+    }
+
+    static func make(url: URL, context: BrowserHTTPContext?) -> DownloadSourceInfo {
+        let pageURL = context?.sourcePageURL
+        let top = context?.topPageURL
+        let pageKey = normalizedKey(top) ?? normalizedKey(pageURL)
+        return DownloadSourceInfo(pageKey: pageKey,
+                                  pageURL: pageURL,
+                                  topPageURL: top,
+                                  mediaKey: mediaKey(for: url))
     }
 }

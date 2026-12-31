@@ -33,6 +33,8 @@ struct SegmentJobState: Codable {
     var segmentHashes: [String: String]? = nil
     /// 浏览器检测/下载共用的请求上下文（可选，旧状态缺失解码为 nil）
     var httpContext: BrowserHTTPContext? = nil
+    /// 可刷新来源描述（用于签名过期后刷新链接）
+    var sourceInfo: DownloadSourceInfo? = nil
 }
 
 /// 分片下载引擎：后台 URLSession + 全局 8 / 每任务 4 并发 + 断点续传
@@ -180,7 +182,8 @@ final class SegmentRunner: NSObject, ObservableObject {
     // MARK: - 对外接口
 
     /// 启动分片下载（第一次调用会拉取并解析播放列表）
-    func start(id: String, title: String, url: URL, httpContext: BrowserHTTPContext? = nil) {
+    func start(id: String, title: String, url: URL, httpContext: BrowserHTTPContext? = nil,
+               sourceInfo: DownloadSourceInfo? = nil) {
         guard jobs[id] == nil else { return }
         // 关键：同步创建目录 + 占位 job（pendingParse），再异步解析播放列表。
         // 这样 DownloadManager 立刻 pause/stopAll 时一定能找到并 pause 该任务，
@@ -218,6 +221,7 @@ final class SegmentRunner: NSObject, ObservableObject {
             pendingParse: true
         )
         placeholder.httpContext = httpContext
+        placeholder.sourceInfo = sourceInfo
         jobs[id] = placeholder
         dirs[id] = dir
         hashToID[Self.directoryName(for: id)] = id
@@ -262,6 +266,7 @@ final class SegmentRunner: NSObject, ObservableObject {
                 } else {
                     state.httpContext = current.httpContext
                 }
+                state.sourceInfo = sourceInfo ?? current.sourceInfo
                 state.updatedAt = Date()
                 self.jobs[id] = state
                 self.dirs[id] = dir
@@ -294,6 +299,69 @@ final class SegmentRunner: NSObject, ObservableObject {
                 refreshAdaptiveSnapshot(force: true)
                 self.onFailure?(id, error.localizedDescription)
             }
+        }
+    }
+
+    /// 签名/Token 过期后原地刷新源地址：校验同一内容后替换分片 URL，保留已完成分片继续下载
+    func refreshSource(id: String, playlistURL: URL, httpContext: BrowserHTTPContext?,
+                       sourceInfo: DownloadSourceInfo? = nil) async throws {
+        guard let existing = jobs[id] else {
+            throw PlaylistError.network("任务状态不存在，无法刷新链接")
+        }
+        let playlist = try await PlaylistParser.load(playlistURL, context: httpContext)
+        guard !playlist.isDRM else { throw PlaylistError.drmProtected }
+        guard var job = jobs[id] else {
+            throw PlaylistError.network("任务已被移除，无法刷新链接")
+        }
+        let oldCount = existing.segmentURLs.count
+        let newSegments = playlist.segments
+        guard oldCount > 0, oldCount == newSegments.count else {
+            throw PlaylistError.network("新链接分片数量不一致（\(newSegments.count) ≠ \(oldCount)），已取消刷新")
+        }
+        guard abs(existing.totalDuration - playlist.totalDuration) <= max(1.0, existing.totalDuration * 0.01) else {
+            throw PlaylistError.network("新链接时长与当前任务不一致，已取消刷新")
+        }
+        if existing.durations.count == oldCount {
+            for index in 0..<oldCount {
+                let oldDuration = existing.durations[index]
+                let newDuration = newSegments[index].duration
+                if abs(oldDuration - newDuration) > max(1.0, oldDuration * 0.05) {
+                    throw PlaylistError.network("新链接分片时长不一致，已取消刷新")
+                }
+            }
+        }
+        guard (playlist.initSegment != nil) == (existing.initURL != nil) else {
+            throw PlaylistError.network("新链接容器结构与当前任务不一致，已取消刷新")
+        }
+        guard (playlist.key != nil) == (existing.keyURI != nil) else {
+            throw PlaylistError.network("新链接加密结构与当前任务不一致，已取消刷新")
+        }
+        cancelActive(for: id)
+        job.segmentURLs = newSegments.map { $0.url.absoluteString }
+        job.durations = newSegments.map { $0.duration }
+        job.mediaSequence = playlist.mediaSequence
+        job.totalDuration = playlist.totalDuration
+        job.initURL = playlist.initSegment?.absoluteString
+        job.keyURI = playlist.key?.uri.absoluteString
+        job.keyIV = playlist.key?.iv?.base64EncodedString()
+        job.container = playlist.initSegment != nil ? "mp4" : "ts"
+        job.discontinuities = playlist.discontinuities
+        job.keyChanges = playlist.keyChanges
+        job.failure = nil
+        job.paused = false
+        if let httpContext { job.httpContext = httpContext }
+        if let sourceInfo { job.sourceInfo = sourceInfo }
+        job.updatedAt = Date()
+        jobs[id] = job
+        keyCache.removeValue(forKey: id)
+        retries = retries.filter { !$0.key.hasPrefix("\(id)#") }
+        persist(id)
+        DiagnosticsLog.write("[续传刷新] 已更新链接 共\(oldCount)段 已完成\(job.completed.count)段")
+        if job.completed.count >= job.segmentURLs.count, !finishing.contains(id) {
+            finishing.insert(id)
+            finish(id)
+        } else {
+            pump()
         }
     }
 
