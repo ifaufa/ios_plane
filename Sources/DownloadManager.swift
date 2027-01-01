@@ -22,6 +22,8 @@ struct DownloadTaskInfo: Identifiable, Equatable {
         case downloading
         case paused
         case failed(String)
+        /// 失败后等待自动重试（次数 1...3，附带最后一次失败原因）
+        case retrying(Int, String)
 
         var isActive: Bool { self == .downloading }
     }
@@ -135,6 +137,17 @@ final class DownloadManager: NSObject, ObservableObject {
         case .downloading: return "下载中"
         case .paused: return "已暂停"
         case .failed: return "失败"
+        case .retrying(let attempt, _): return "等待重试(\(attempt)/3)"
+        }
+    }
+
+    private func statusLabel(_ status: DownloadTaskInfo.Status) -> String {
+        switch status {
+        case .queued: return "queued"
+        case .downloading: return "downloading"
+        case .paused: return "paused"
+        case .failed(let message): return "failed(\(message))"
+        case .retrying(let attempt, let message): return "retrying(\(attempt)/3:\(message))"
         }
     }
 
@@ -278,6 +291,7 @@ final class DownloadManager: NSObject, ObservableObject {
             case .downloading: statusText = "downloading"
             case .paused: statusText = "paused"
             case .failed(let message): statusText = "failed"; failure = message
+            case .retrying(_, let message): statusText = "failed"; failure = message
             }
             let at = addedAt[task.id] ?? Date()
             list.append(PersistedTask(id: task.id, url: task.url.absoluteString, title: task.title,
@@ -362,11 +376,9 @@ final class DownloadManager: NSObject, ObservableObject {
             if let httpContext { httpContexts[matched.id] = httpContext }
             sourceInfos[matched.id] = mergedSourceInfo(old: oldInfo, new: newInfo)
             DiagnosticsLog.write("[匹配] 命中旧任务，刷新续传 title=\(matched.title) oldMedia=\(oldInfo?.mediaKey ?? "-") newMedia=\(newInfo.mediaKey ?? "-") oldAliases=\(oldInfo?.pageAliases.sorted() ?? []) newAliases=\(newInfo.pageAliases.sorted())")
-            update(matched.id) {
-                if case .failed = $0.status {
-                    $0.status = .failed("链接已更新，正在刷新续传…")
-                }
-            }
+            update(matched.id) { $0.status = .failed("链接已更新，正在刷新续传…"); $0.stalled = false }
+            cancelScheduledRetry(id: matched.id)
+            retryAttempts.removeValue(forKey: matched.id)
             Task { @MainActor in
                 _ = await self.refreshTaskSource(id: matched.id, newURL: url, newContext: httpContext)
             }
@@ -431,12 +443,28 @@ final class DownloadManager: NSObject, ObservableObject {
         for task in tasks where task.id != id {
             evaluated += 1
             let statusOK: Bool
+            let statusReason: String
             switch task.status {
-            case .failed, .paused: statusOK = true
-            default: statusOK = false
+            case .failed:
+                statusOK = true
+                statusReason = "状态=failed"
+            case .paused:
+                statusOK = true
+                statusReason = "状态=paused"
+            case .retrying(let attempt, _):
+                statusOK = true
+                statusReason = "状态=retrying(\(attempt)/3)"
+            case .queued:
+                let inPending = pending.contains(where: { $0.url.absoluteString == task.id })
+                    || pendingSegmentResume.contains(task.id)
+                statusOK = !inPending
+                statusReason = inPending ? "状态=queued(正常排队中)" : "状态=queued(孤立排队，疑似旧版重试bug)"
+            case .downloading:
+                statusOK = false
+                statusReason = "状态=downloading(下载中)"
             }
             guard statusOK else {
-                DiagnosticsLog.write("[匹配] 跳过 title=\(task.title) 原因=状态非failed/paused(\(task.status))")
+                DiagnosticsLog.write("[匹配] 跳过 title=\(task.title) 原因=\(statusReason)")
                 continue
             }
             guard let old = sourceInfos[task.id] else {
@@ -461,10 +489,10 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             if case .failed = task.status {
                 score += 3
-                reasons.append("状态=failed")
-            } else {
-                reasons.append("状态=paused")
+            } else if case .retrying = task.status {
+                score += 2
             }
+            reasons.append(statusReason)
             let reason = reasons.joined(separator: " ")
             DiagnosticsLog.write("[匹配] 候选 title=\(task.title) score=\(score) \(reason)")
             if best == nil || score > best!.score {
@@ -565,6 +593,8 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             update(id) { $0.status = .downloading; $0.stalled = false }
             pausedByUserIDs.remove(id)
+            cancelScheduledRetry(id: id)
+            retryAttempts.removeValue(forKey: id)
             persistNow()
             DiagnosticsLog.write("[续传刷新] 任务已恢复下载：" + task.title)
             return true
@@ -578,21 +608,26 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - 全部开始 / 全部停止
 
-    /// 是否存在可恢复（暂停/失败）的任务
+    /// 是否存在可恢复（暂停/失败/等待重试）的任务
     var hasResumableTasks: Bool {
-        tasks.contains { $0.status == .paused || isFailed($0.status) }
+        tasks.contains { $0.status == .paused || isFailed($0.status) || isRetrying($0.status) }
     }
 
-    /// 是否存在正在下载或排队中的任务
+    /// 是否存在正在下载、排队或等待重试的任务
     var hasRunningTasks: Bool {
-        tasks.contains { $0.status == .downloading || $0.status == .queued }
+        tasks.contains {
+            switch $0.status {
+            case .downloading, .queued, .retrying: return true
+            default: return false
+            }
+        }
     }
 
-    /// 全部开始：恢复所有暂停/失败任务，其余保持排队
+    /// 全部开始：恢复所有暂停/失败/等待重试任务，其余保持排队
     func startAll() {
         let snapshot = tasks
         var resumed = 0
-        for task in snapshot where task.status == .paused || isFailed(task.status) {
+        for task in snapshot where task.status == .paused || isFailed(task.status) || isRetrying(task.status) {
             resume(task)
             resumed += 1
         }
@@ -600,12 +635,12 @@ final class DownloadManager: NSObject, ObservableObject {
         DiagnosticsLog.write("[下载] 全部开始 恢复=" + String(resumed) + " 条 活跃=" + String(activeCount))
     }
 
-    /// 全部停止：暂停所有正在下载与排队中的任务（批量期间不推进队列，避免启动孤儿任务）
+    /// 全部停止：暂停所有正在下载、排队与等待重试的任务（批量期间不推进队列，避免启动孤儿任务）
     func stopAll() {
         let snapshot = tasks
         var paused = 0
         isBatchStopping = true
-        for task in snapshot where task.status == .downloading || task.status == .queued {
+        for task in snapshot where task.status == .downloading || task.status == .queued || isRetrying(task.status) {
             pause(task, scheduleNext: false)
             paused += 1
         }
@@ -620,6 +655,10 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 统一进度更新入口：任何进度前进都应清除"卡住"标记
     func noteProgress(id: String, progress: Double) {
         let now = CACurrentMediaTime()
+        let oldProgress = tasks.first(where: { $0.id == id })?.progress ?? 0
+        if progress > oldProgress + 0.0001 {
+            retryAttempts.removeValue(forKey: id)
+        }
         progressMarks[id] = now
         var history = progressHistory[id] ?? []
         history.append(now)
@@ -637,6 +676,8 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func pause(_ info: DownloadTaskInfo, scheduleNext: Bool) {
         pausedByUserIDs.insert(info.id)
+        cancelScheduledRetry(id: info.id)
+        retryAttempts.removeValue(forKey: info.id)
         // 无论当前状态，先从两个待启动队列移除
         pending.removeAll { $0.url.absoluteString == info.id }
         pendingSegmentResume.removeAll { $0 == info.id }
@@ -652,7 +693,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         switch info.status {
-        case .queued:
+        case .queued, .retrying:
             update(info.id) { $0.status = .paused }
         case .downloading:
             update(info.id) { $0.status = .paused; $0.stalled = false }
@@ -669,29 +710,38 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func resume(_ info: DownloadTaskInfo) {
-        guard info.status == .paused || isFailed(info.status) else { return }
+        guard info.status == .paused || isFailed(info.status) || isRetrying(info.status) else { return }
+        cancelScheduledRetry(id: info.id)
+        retryAttempts.removeValue(forKey: info.id)
         pausedByUserIDs.remove(info.id)
         resumeBaseline[info.id] = info.progress
         update(info.id) { $0.status = .queued; $0.stalled = false }
+        startResume(id: info.id, url: info.url, title: info.title)
+    }
 
-        if SegmentRunner.shared.state(of: info.id) != nil {
+    /// 真正把任务送入分片恢复或待启动队列（供手动恢复与自动重试共用）
+    private func startResume(id: String, url: URL, title: String) {
+        if SegmentRunner.shared.state(of: id) != nil {
             if activeCount < maxConcurrent {
-                SegmentRunner.shared.resume(info.id)
-                update(info.id) { $0.status = .downloading }
-                DiagnosticsLog.write("[下载] 恢复任务 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
+                SegmentRunner.shared.resume(id)
+                update(id) { $0.status = .downloading; $0.stalled = false }
+                DiagnosticsLog.write("[下载] 恢复任务 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
             } else {
-                if !pendingSegmentResume.contains(info.id) { pendingSegmentResume.append(info.id) }
-                update(info.id) { $0.status = .queued }
-                DiagnosticsLog.write("[下载] 排队等待 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
+                if !pendingSegmentResume.contains(id) { pendingSegmentResume.append(id) }
+                update(id) { $0.status = .queued; $0.stalled = false }
+                DiagnosticsLog.write("[下载] 排队等待 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
             }
             persistNow()
             return
         }
         if activeCount < maxConcurrent {
-            begin(url: info.url, title: info.title)
+            begin(url: url, title: title)
         } else {
-            pending.append((info.url, info.title))
-            DiagnosticsLog.write("[下载] 排队等待 \(info.title) 活跃=\(activeCount)/\(maxConcurrent)")
+            if !pending.contains(where: { $0.url.absoluteString == id }) {
+                pending.append((url, title))
+            }
+            update(id) { $0.status = .queued; $0.stalled = false }
+            DiagnosticsLog.write("[下载] 排队等待 \(title) 活跃=\(activeCount)/\(maxConcurrent)")
         }
         persistNow()
     }
@@ -763,6 +813,9 @@ final class DownloadManager: NSObject, ObservableObject {
         sourceInfos.removeValue(forKey: info.id)
         autoRefreshInFlight.remove(info.id)
         autoRefreshLastAttempt.removeValue(forKey: info.id)
+        cancelScheduledRetry(id: info.id)
+        retryAttempts.removeValue(forKey: info.id)
+        retryGeneration.removeValue(forKey: info.id)
         cancelSessionTask(id: info.id)
         persistNow()
         startNextIfNeeded()
@@ -776,12 +829,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         SegmentRunner.shared.onFailure = { [weak self] id, message in
             guard let self else { return }
-            self.update(id) { $0.status = .failed(message); $0.stalled = false }
-            if self.shouldAttemptAutoRefresh(id: id, message: message) {
-                self.attemptAutoRefresh(id: id)
-            } else {
-                self.startNextIfNeeded()
-            }
+            self.failTask(id: id, message: message, allowAutoRefresh: true)
         }
         SegmentRunner.shared.onAllSegmentsDownloaded = { [weak self] id, playlistURL in
             guard let self else { return }
@@ -852,10 +900,7 @@ final class DownloadManager: NSObject, ObservableObject {
         // 分片态无法被系统解析：仅 fMP4（init+fragments）有合并兜底价值，TS 合并产物 iOS 也解不了
         guard state.container == "mp4" else {
             DiagnosticsLog.write("[7 放弃] TS 分片无法解析，提示改用系统引擎")
-            update(id) {
-                $0.status = .failed("分片无法被系统解析（\(verify.detail)）。可在设置中切换到系统引擎重新下载该视频。")
-            }
-            startNextIfNeeded()
+            failTask(id: id, message: "分片无法被系统解析（\(verify.detail)）。可在设置中切换到系统引擎重新下载该视频。")
             return
         }
 
@@ -899,8 +944,7 @@ final class DownloadManager: NSObject, ObservableObject {
             SegmentRunner.shared.release(id)
             finishTask(id: id)
         } catch {
-            update(id) { $0.status = .failed(error.localizedDescription) }
-            startNextIfNeeded()
+            failTask(id: id, message: error.localizedDescription)
         }
     }
 
@@ -1017,6 +1061,11 @@ final class DownloadManager: NSObject, ObservableObject {
         return false
     }
 
+    private func isRetrying(_ status: DownloadTaskInfo.Status) -> Bool {
+        if case .retrying = status { return true }
+        return false
+    }
+
     // MARK: - 卡滞检测
 
     private func startStallMonitor() {
@@ -1059,15 +1108,15 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func update(_ id: String, _ mutate: (inout DownloadTaskInfo) -> Void) {
         guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        let oldStatus = tasks[idx].status
         mutate(&tasks[idx])
-        switch tasks[idx].status {
-        case .failed(let message):
-            scheduleRetry(id: id, message: message)
-        case .downloading:
-            retryAttempts[id] = nil
+        let newStatus = tasks[idx].status
+        if oldStatus != newStatus {
+            DiagnosticsLog.write("[状态] title=\(tasks[idx].title) \(statusLabel(oldStatus)) -> \(statusLabel(newStatus))")
+        }
+        if case .downloading = newStatus {
+            // 重试次数不在进入下载时清零，只有进度推进、手动重试或任务结束才清零，避免无限重试
             retryPending.remove(id)
-        default:
-            break
         }
     }
 
@@ -1076,6 +1125,15 @@ final class DownloadManager: NSObject, ObservableObject {
     static let autoRetryKey = "download.autoRetry"
     private var retryAttempts: [String: Int] = [:]
     private var retryPending: Set<String> = []
+    private var retryWorkItems: [String: DispatchWorkItem] = [:]
+    private var retryGeneration: [String: Int] = [:]
+
+    private func cancelScheduledRetry(id: String) {
+        retryGeneration[id, default: 0] += 1
+        retryPending.remove(id)
+        retryWorkItems[id]?.cancel()
+        retryWorkItems.removeValue(forKey: id)
+    }
 
     private func scheduleRetry(id: String, message: String) {
         let enabled = (UserDefaults.standard.object(forKey: Self.autoRetryKey) as? Bool) ?? true
@@ -1088,16 +1146,46 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         retryAttempts[id] = attempt
         retryPending.insert(id)
+        retryGeneration[id, default: 0] += 1
+        let generation = retryGeneration[id] ?? 0
         let delay = pow(3.0, Double(attempt - 1))
         DiagnosticsLog.write("[下载] 失败将重试(" + String(attempt) + "/3) "
                              + String(format: "%.0f", delay) + "s 后：" + message)
-        update(id) { $0.status = .queued }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.retryPending.remove(id)
-            guard let task = self.tasks.first(where: { $0.id == id }),
-                  case .queued = task.status else { return }
-            self.resume(task)
+        // 关键：等待重试使用独立 retrying 状态，不再伪装成普通 queued
+        update(id) { $0.status = .retrying(attempt, message); $0.stalled = false }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.fireScheduledRetry(id: id, attempt: attempt, generation: generation)
+            }
+        }
+        retryWorkItems[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func fireScheduledRetry(id: String, attempt: Int, generation: Int) {
+        guard retryPending.contains(id),
+              retryGeneration[id] == generation,
+              let task = tasks.first(where: { $0.id == id }),
+              case .retrying(let currentAttempt, _) = task.status,
+              currentAttempt == attempt else { return }
+        retryWorkItems.removeValue(forKey: id)
+        retryPending.remove(id)
+        guard !pausedByUserIDs.contains(id) else { return }
+        DiagnosticsLog.write("[下载] 自动重试第\(attempt)/3次 开始：\(task.title)")
+        startResume(id: id, url: task.url, title: task.title)
+    }
+
+    /// 统一失败入口：设置 failed，按需自动刷新或进入 1s/3s/9s 重试（等待期显示 retrying）
+    private func failTask(id: String, message: String, allowAutoRefresh: Bool = false) {
+        guard tasks.contains(where: { $0.id == id }) else { return }
+        cancelScheduledRetry(id: id)
+        retryPending.remove(id)
+        update(id) { $0.status = .failed(message); $0.stalled = false }
+        if allowAutoRefresh, shouldAttemptAutoRefresh(id: id, message: message) {
+            attemptAutoRefresh(id: id)
+        } else {
+            scheduleRetry(id: id, message: message)
+            startNextIfNeeded()
         }
     }
 
@@ -1139,6 +1227,9 @@ final class DownloadManager: NSObject, ObservableObject {
         sourceInfos.removeValue(forKey: id)
         autoRefreshInFlight.remove(id)
         autoRefreshLastAttempt.removeValue(forKey: id)
+        cancelScheduledRetry(id: id)
+        retryAttempts.removeValue(forKey: id)
+        retryGeneration.removeValue(forKey: id)
         persistNow()
         startNextIfNeeded()
     }
@@ -1193,8 +1284,7 @@ extension DownloadManager: AVAssetDownloadDelegate {
                 self.reportSuccess(title: title, size: size)
                 self.finishTask(id: id)
             } catch {
-                self.update(id) { $0.status = .failed(error.localizedDescription) }
-                self.startNextIfNeeded()
+                self.failTask(id: id, message: error.localizedDescription)
             }
         }
     }
@@ -1209,10 +1299,9 @@ extension DownloadManager: AVAssetDownloadDelegate {
                 self.progressMarks.removeValue(forKey: id)
                 self.startNextIfNeeded()
             } else {
-                self.update(id) { $0.status = .failed(error.localizedDescription); $0.stalled = false }
                 self.progressMarks.removeValue(forKey: id)
                 self.reportFailure(title: self.pendingTitles[id] ?? id, reason: error.localizedDescription)
-                self.startNextIfNeeded()
+                self.failTask(id: id, message: error.localizedDescription)
             }
         }
     }

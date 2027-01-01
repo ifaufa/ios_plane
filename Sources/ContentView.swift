@@ -1328,6 +1328,9 @@ struct DownloadRow: View {
             case .failed(let message):
                 Text("失败：\(message)")
                     .font(.caption).foregroundStyle(.red)
+            case .retrying(let attempt, let message):
+                Text("失败，等待第 \(attempt)/3 次重试：\(message)")
+                    .font(.caption).foregroundStyle(.orange)
             }
 
             if task.stalled {
@@ -1345,6 +1348,9 @@ struct DownloadRow: View {
             HStack(spacing: 18) {
                 switch task.status {
                 case .downloading, .queued:
+                    Button("暂停") { downloads.pause(task) }
+                case .retrying:
+                    Button("重试") { downloads.resume(task) }
                     Button("暂停") { downloads.pause(task) }
                 case .paused:
                     Button("继续") { downloads.resume(task) }
