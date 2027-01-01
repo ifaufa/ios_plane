@@ -316,24 +316,29 @@ final class SegmentRunner: NSObject, ObservableObject {
         let oldCount = existing.segmentURLs.count
         let newSegments = playlist.segments
         guard oldCount > 0, oldCount == newSegments.count else {
-            throw PlaylistError.network("新链接分片数量不一致（\(newSegments.count) ≠ \(oldCount)），已取消刷新")
+            DiagnosticsLog.write("[续传刷新] 校验失败：分片数量不一致 old=\(oldCount) new=\(newSegments.count)")
+            throw PlaylistError.network("新链接分片数量不一致（新=\(newSegments.count)，旧=\(oldCount)），已取消刷新")
         }
         guard abs(existing.totalDuration - playlist.totalDuration) <= max(1.0, existing.totalDuration * 0.01) else {
-            throw PlaylistError.network("新链接时长与当前任务不一致，已取消刷新")
+            DiagnosticsLog.write("[续传刷新] 校验失败：总时长不一致 old=\(String(format: "%.2f", existing.totalDuration))s new=\(String(format: "%.2f", playlist.totalDuration))s")
+            throw PlaylistError.network("新链接时长与当前任务不一致（新=\(String(format: "%.1f", playlist.totalDuration))s，旧=\(String(format: "%.1f", existing.totalDuration))s），已取消刷新")
         }
         if existing.durations.count == oldCount {
             for index in 0..<oldCount {
                 let oldDuration = existing.durations[index]
                 let newDuration = newSegments[index].duration
                 if abs(oldDuration - newDuration) > max(1.0, oldDuration * 0.05) {
-                    throw PlaylistError.network("新链接分片时长不一致，已取消刷新")
+                    DiagnosticsLog.write("[续传刷新] 校验失败：第\(index + 1)段时长不一致 old=\(String(format: "%.2f", oldDuration))s new=\(String(format: "%.2f", newDuration))s")
+                    throw PlaylistError.network("新链接第 \(index + 1) 段时长不一致，已取消刷新")
                 }
             }
         }
         guard (playlist.initSegment != nil) == (existing.initURL != nil) else {
+            DiagnosticsLog.write("[续传刷新] 校验失败：容器结构不一致 oldInit=\(existing.initURL != nil) newInit=\(playlist.initSegment != nil)")
             throw PlaylistError.network("新链接容器结构与当前任务不一致，已取消刷新")
         }
         guard (playlist.key != nil) == (existing.keyURI != nil) else {
+            DiagnosticsLog.write("[续传刷新] 校验失败：加密结构不一致 oldKey=\(existing.keyURI != nil) newKey=\(playlist.key != nil)")
             throw PlaylistError.network("新链接加密结构与当前任务不一致，已取消刷新")
         }
         cancelActive(for: id)
@@ -356,7 +361,7 @@ final class SegmentRunner: NSObject, ObservableObject {
         keyCache.removeValue(forKey: id)
         retries = retries.filter { !$0.key.hasPrefix("\(id)#") }
         persist(id)
-        DiagnosticsLog.write("[续传刷新] 已更新链接 共\(oldCount)段 已完成\(job.completed.count)段")
+        DiagnosticsLog.write("[续传刷新] 校验通过，已更新链接 共\(oldCount)段 已完成\(job.completed.count)段 总时长=\(String(format: "%.1f", playlist.totalDuration))s")
         if job.completed.count >= job.segmentURLs.count, !finishing.contains(id) {
             finishing.insert(id)
             finish(id)

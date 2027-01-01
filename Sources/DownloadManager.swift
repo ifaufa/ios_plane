@@ -162,6 +162,13 @@ final class DownloadManager: NSObject, ObservableObject {
             if let origin = p.origin { origins[p.id] = origin }
             if let context = p.httpContext { httpContexts[p.id] = context }
             if let info = p.sourceInfo { sourceInfos[p.id] = info }
+            if sourceInfos[p.id] == nil, let context = p.httpContext {
+                let derived = DownloadSourceInfo.make(url: url, context: context)
+                if derived.pageKey != nil || derived.mediaKey != nil {
+                    sourceInfos[p.id] = derived
+                    DiagnosticsLog.write("[匹配] 恢复任务来源信息 title=\(p.title) pageAliases=\(derived.pageAliases.sorted()) mediaKey=\(derived.mediaKey ?? "-")")
+                }
+            }
             guard !tasks.contains(where: { $0.id == p.id }) else { continue }
             addedAt[p.id] = p.addedAt
             let userPaused = p.pausedByUser ?? (p.status == "paused")
@@ -190,6 +197,13 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             if let info = job.sourceInfo, sourceInfos[job.id] == nil {
                 sourceInfos[job.id] = info
+            }
+            if sourceInfos[job.id] == nil, let context = job.httpContext, let url = URL(string: job.sourceURL) {
+                let derived = DownloadSourceInfo.make(url: url, context: context)
+                if derived.pageKey != nil || derived.mediaKey != nil {
+                    sourceInfos[job.id] = derived
+                    DiagnosticsLog.write("[匹配] 从分片状态恢复来源信息 title=\(job.title) pageAliases=\(derived.pageAliases.sorted()) mediaKey=\(derived.mediaKey ?? "-")")
+                }
             }
             let progress = Double(job.completed.count) / Double(max(1, job.segmentURLs.count))
             if let index = tasks.firstIndex(where: { $0.id == job.id }) {
@@ -320,6 +334,9 @@ final class DownloadManager: NSObject, ObservableObject {
                sourceInfo: DownloadSourceInfo? = nil) {
         let id = url.absoluteString
         let newInfo = sourceInfo ?? DownloadSourceInfo.make(url: url, context: httpContext)
+        if httpContext != nil || !newInfo.pageAliases.isEmpty {
+            DiagnosticsLog.write("[匹配] 新候选 url=\(url.absoluteString.prefix(160)) pageAliases=\(newInfo.pageAliases.sorted()) mediaKey=\(newInfo.mediaKey ?? "-")")
+        }
         if tasks.contains(where: { $0.id == id }) {
             // 同 URL 任务已存在（例如手动补下中）：若窗口需要归属，补上来源
             var changed = false
@@ -341,9 +358,10 @@ final class DownloadManager: NSObject, ObservableObject {
 
         // 同页面/同媒体路径的新签名链接：若旧任务处于失败/暂停，刷新旧任务续传而非新建
         if let matched = matchingRefreshTarget(excluding: id, info: newInfo) {
+            let oldInfo = sourceInfos[matched.id]
             if let httpContext { httpContexts[matched.id] = httpContext }
-            sourceInfos[matched.id] = mergedSourceInfo(old: sourceInfos[matched.id], new: newInfo)
-            DiagnosticsLog.write("[下载] 新链接匹配到未完成任务，刷新续传：" + matched.title)
+            sourceInfos[matched.id] = mergedSourceInfo(old: oldInfo, new: newInfo)
+            DiagnosticsLog.write("[匹配] 命中旧任务，刷新续传 title=\(matched.title) oldMedia=\(oldInfo?.mediaKey ?? "-") newMedia=\(newInfo.mediaKey ?? "-") oldAliases=\(oldInfo?.pageAliases.sorted() ?? []) newAliases=\(newInfo.pageAliases.sorted())")
             update(matched.id) {
                 if case .failed = $0.status {
                     $0.status = .failed("链接已更新，正在刷新续传…")
@@ -388,23 +406,82 @@ final class DownloadManager: NSObject, ObservableObject {
         if result.pageURL == nil { result.pageURL = old?.pageURL }
         if result.topPageURL == nil { result.topPageURL = old?.topPageURL }
         if result.mediaKey == nil { result.mediaKey = old?.mediaKey }
+        var aliases = Set<String>()
+        if let old { aliases.formUnion(old.pageAliases) }
+        aliases.formUnion(result.pageAliases)
+        let covered = Set([
+            DownloadSourceInfo.normalizedKey(result.pageKey),
+            DownloadSourceInfo.normalizedKey(result.pageURL),
+            DownloadSourceInfo.normalizedKey(result.topPageURL)
+        ].compactMap { $0 })
+        let extras = aliases.subtracting(covered).sorted()
+        result.extraPageAliases = extras.isEmpty ? nil : extras
         return result
     }
 
     private func matchingRefreshTarget(excluding id: String, info: DownloadSourceInfo) -> DownloadTaskInfo? {
-        guard let newPage = info.pageKey else { return nil }
-        return tasks.first { task in
-            guard task.id != id else { return false }
-            switch task.status {
-            case .failed, .paused: break
-            default: return false
-            }
-            guard let old = sourceInfos[task.id], old.pageKey == newPage else { return false }
-            if let oldMedia = old.mediaKey, let newMedia = info.mediaKey, oldMedia != newMedia {
-                return false
-            }
-            return true
+        let newAliases = info.pageAliases
+        let newMedia = info.mediaKey
+        guard !newAliases.isEmpty else {
+            DiagnosticsLog.write("[匹配] 新候选缺少页面身份，无法匹配旧任务 mediaKey=\(newMedia ?? "-")")
+            return nil
         }
+        var best: (task: DownloadTaskInfo, score: Int, reason: String)?
+        var evaluated = 0
+        for task in tasks where task.id != id {
+            evaluated += 1
+            let statusOK: Bool
+            switch task.status {
+            case .failed, .paused: statusOK = true
+            default: statusOK = false
+            }
+            guard statusOK else {
+                DiagnosticsLog.write("[匹配] 跳过 title=\(task.title) 原因=状态非failed/paused(\(task.status))")
+                continue
+            }
+            guard let old = sourceInfos[task.id] else {
+                DiagnosticsLog.write("[匹配] 跳过 title=\(task.title) 原因=旧任务无来源信息(sourceInfo)")
+                continue
+            }
+            let oldAliases = old.pageAliases
+            let overlap = oldAliases.intersection(newAliases)
+            guard !overlap.isEmpty else {
+                DiagnosticsLog.write("[匹配] 跳过 title=\(task.title) 原因=页面别名无交集 old=\(oldAliases.sorted()) new=\(newAliases.sorted())")
+                continue
+            }
+            var score = 10 + overlap.count * 5
+            var reasons: [String] = ["页面别名交集=\(overlap.sorted())"]
+            if let oldMedia = old.mediaKey, let newMedia, oldMedia == newMedia {
+                score += 100
+                reasons.append("mediaKey相同")
+            } else if let oldMedia = old.mediaKey, let newMedia, oldMedia != newMedia {
+                reasons.append("mediaKey不同(old=\(oldMedia) new=\(newMedia))，按页面匹配并交由内容校验")
+            } else {
+                reasons.append("mediaKey缺失")
+            }
+            if case .failed = task.status {
+                score += 3
+                reasons.append("状态=failed")
+            } else {
+                reasons.append("状态=paused")
+            }
+            let reason = reasons.joined(separator: " ")
+            DiagnosticsLog.write("[匹配] 候选 title=\(task.title) score=\(score) \(reason)")
+            if best == nil || score > best!.score {
+                best = (task, score, reason)
+            } else if score == best!.score {
+                DiagnosticsLog.write("[匹配] 同分候选：当前保留先匹配到的 title=\(best!.task.title) score=\(score)")
+            }
+        }
+        if evaluated == 0 {
+            DiagnosticsLog.write("[匹配] 没有其他旧任务可匹配")
+        }
+        if let best {
+            DiagnosticsLog.write("[匹配] 命中 title=\(best.task.title) score=\(best.score) 依据=\(best.reason)")
+            return best.task
+        }
+        DiagnosticsLog.write("[匹配] 未命中任何旧任务 newAliases=\(newAliases.sorted()) newMedia=\(newMedia ?? "-")")
+        return nil
     }
 
     private static func isExpiryMessage(_ message: String) -> Bool {
@@ -463,9 +540,11 @@ final class DownloadManager: NSObject, ObservableObject {
     @discardableResult
     private func refreshTaskSource(id: String, newURL: URL, newContext: BrowserHTTPContext?) async -> Bool {
         guard let task = tasks.first(where: { $0.id == id }) else { return false }
+        let oldInfo = sourceInfos[id]
         let newInfo = DownloadSourceInfo.make(url: newURL, context: newContext)
+        DiagnosticsLog.write("[续传刷新] 开始刷新 title=\(task.title) oldMedia=\(oldInfo?.mediaKey ?? "-") newMedia=\(newInfo.mediaKey ?? "-") oldAliases=\(oldInfo?.pageAliases.sorted() ?? []) newAliases=\(newInfo.pageAliases.sorted()) hasContext=\(newContext != nil)")
         if let newContext { httpContexts[id] = newContext }
-        sourceInfos[id] = mergedSourceInfo(old: sourceInfos[id], new: newInfo)
+        sourceInfos[id] = mergedSourceInfo(old: oldInfo, new: newInfo)
         autoRefreshLastAttempt[id] = Date()
         let hasState = SegmentRunner.shared.state(of: id) != nil
         do {

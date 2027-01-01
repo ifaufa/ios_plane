@@ -119,6 +119,22 @@ struct DownloadSourceInfo: Codable, Equatable {
     var pageURL: String?
     var topPageURL: String?
     var mediaKey: String?
+    /// 历史上出现过的其他页面别名（跨 embed/video/重定向保持匹配）
+    var extraPageAliases: [String]? = nil
+
+    /// 页面身份别名集合（顶层页/iframe 页/主 pageKey），用于新旧链接跨 embed/video 路径匹配
+    var pageAliases: Set<String> {
+        var result = Set<String>()
+        if let pageKey = Self.normalizedKey(pageKey) { result.insert(pageKey) }
+        if let url = Self.normalizedKey(pageURL) { result.insert(url) }
+        if let top = Self.normalizedKey(topPageURL) { result.insert(top) }
+        if let extras = extraPageAliases {
+            for item in extras {
+                if let key = Self.normalizedKey(item) { result.insert(key) }
+            }
+        }
+        return result
+    }
 
     static func normalizedKey(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty, let components = URLComponents(string: raw),

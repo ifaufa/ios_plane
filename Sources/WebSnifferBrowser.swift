@@ -877,7 +877,7 @@ final class BrowserModel: NSObject, ObservableObject {
                 if (!u || u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return;
                 var abs = new URL(u, baseHref).href;
                 if (!(abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0)) return;
-                media[abs] = 1;
+                media[abs] = baseHref;
               } catch(e){}
             }
             function scanJW(doc){
@@ -953,8 +953,8 @@ final class BrowserModel: NSObject, ObservableObject {
             var cached = window.__planeSelection || '';
             // 实时选区优先级最高；点按钮时选区可能已被系统清空，回退到复制/选中时缓存的内容
             var sel = (live && live.trim().length > 0) ? live : cached;
-            return JSON.stringify({ urls: Object.keys(urls), media: Object.keys(media), selection: sel, usedCache: !(live && live.trim().length > 0) });
-          } catch (e) { return JSON.stringify({ urls: [], media: [], selection: '' }); }
+            return JSON.stringify({ urls: Object.keys(urls), media: Object.keys(media), mediaFrames: media, selection: sel, usedCache: !(live && live.trim().length > 0) });
+          } catch (e) { return JSON.stringify({ urls: [], media: [], mediaFrames: {}, selection: '' }); }
         })();
         """#
         webView.evaluateJavaScript(script) { [weak self] result, _ in
@@ -966,24 +966,33 @@ final class BrowserModel: NSObject, ObservableObject {
 
             let pageURLs = (object["urls"] as? [String] ?? []).filter { $0.lowercased().contains(".m3u8") }
             let mediaURLs = object["media"] as? [String] ?? []
+            let mediaFrames = object["mediaFrames"] as? [String: String] ?? [:]
             var seenURLs = Set<String>()
-            var candidateURLs: [String] = []
+            var candidateItems: [(url: String, sourcePage: String?)] = []
             for raw in mediaURLs + pageURLs {
                 let lower = raw.lowercased()
                 guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { continue }
                 if seenURLs.insert(raw).inserted {
-                    candidateURLs.append(raw)
-                    if candidateURLs.count >= 60 { break }
+                    candidateItems.append((raw, mediaFrames[raw]))
+                    if candidateItems.count >= 60 { break }
                 }
             }
             let selection = object["selection"] as? String ?? ""
             let usedCache = (object["usedCache"] as? Bool) ?? false
-            let pageEntries = candidateURLs.map { LinkParser.Entry(title: nil, url: $0) }
             let selectionEntries = LinkParser.parse(selection).filter { $0.url.lowercased().contains(".m3u8") }
             let preview = String(selection.prefix(30))
 
             DispatchQueue.main.async {
-                let pageSummary = self.addCandidates(pageEntries, source: .page, inspect: true)
+                var pageSummary = AddSummary()
+                for item in candidateItems {
+                    let summary = self.addCandidates([LinkParser.Entry(title: nil, url: item.url)],
+                                                     source: .page,
+                                                     inspect: true,
+                                                     sourcePageURL: item.sourcePage)
+                    pageSummary.added += summary.added
+                    pageSummary.duplicated += summary.duplicated
+                    pageSummary.titleUpdated += summary.titleUpdated
+                }
                 let selectionSummary = self.addCandidates(selectionEntries, source: .selection, inspect: true)
                 var total = AddSummary()
                 total.added = pageSummary.added + selectionSummary.added
