@@ -73,6 +73,8 @@ struct Candidate: Identifiable, Equatable {
     var discoverySource: String? = nil
     /// 来源优先级（越大越可信）
     var sourcePriority: Int = 0
+    /// 主列表候选：用户手动选择的变体 URL；nil 表示默认最高带宽
+    var selectedVariantURL: String? = nil
 
     init(id: String, url: URL, title: String? = nil, sources: Set<Source>, firstSeenAt: Date = Date()) {
         self.id = id
@@ -137,6 +139,10 @@ struct Candidate: Identifiable, Equatable {
         case .available:
             guard let info else { return "可用" }
             if info.isMaster {
+                if let selected = selectedVariantURL,
+                   let hit = info.variants.first(where: { $0.url == selected }) {
+                    return "主列表 · \(info.variants.count) 个码率 · 已选 \(Self.variantLabel(hit))"
+                }
                 let best = info.variants.max { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }
                 let res = best?.resolution ?? "未知"
                 return "主列表 · \(info.variants.count) 个码率 · 默认最高 \(res)"
@@ -149,6 +155,59 @@ struct Candidate: Identifiable, Equatable {
             else if info.encrypted { parts.append("已加密(AES-128)") }
             return parts.joined(separator: " · ")
         }
+    }
+
+    /// 实际生效的主列表变体：手动选择优先，否则默认最高带宽（保持旧行为）
+    var resolvedMasterVariant: M3U8Variant? {
+        guard let info, info.isMaster, !info.variants.isEmpty else { return nil }
+        if let selected = selectedVariantURL,
+           let hit = info.variants.first(where: { $0.url == selected }) {
+            return hit
+        }
+        return info.variants.max { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }
+    }
+
+    /// 供码率选择菜单展示：带宽降序，缺失时按分辨率降序并保持原始顺序
+    var sortedMasterVariants: [M3U8Variant] {
+        guard let info, info.isMaster else { return [] }
+        return info.variants.enumerated().sorted { lhs, rhs in
+            let lb = lhs.element.bandwidth ?? -1
+            let rb = rhs.element.bandwidth ?? -1
+            if lb != rb { return lb > rb }
+            let lr = Self.resolutionRank(lhs.element.resolution)
+            let rr = Self.resolutionRank(rhs.element.resolution)
+            if lr != rr { return lr > rr }
+            return lhs.offset < rhs.offset
+        }.map { $0.element }
+    }
+
+    var selectedVariantIsManual: Bool {
+        guard let info, info.isMaster, let selected = selectedVariantURL else { return false }
+        return info.variants.contains(where: { $0.url == selected })
+    }
+
+    static func variantLabel(_ variant: M3U8Variant) -> String {
+        var parts: [String] = []
+        let resolution = (variant.resolution ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        parts.append(resolution.isEmpty ? "未知分辨率" : resolution)
+        if let bandwidth = variant.bandwidth, bandwidth > 0 {
+            if bandwidth >= 1_000_000 {
+                parts.append(String(format: "%.1f Mbps", Double(bandwidth) / 1_000_000))
+            } else {
+                parts.append(String(format: "%.0f kbps", Double(bandwidth) / 1000))
+            }
+        } else {
+            parts.append("未知码率")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func resolutionRank(_ resolution: String?) -> Int {
+        guard let resolution, !resolution.isEmpty else { return 0 }
+        let parts = resolution.lowercased().split(whereSeparator: { $0 == "x" || $0 == "*" })
+        if parts.count >= 2, let w = Int(parts[0]), let h = Int(parts[1]) { return w * h }
+        if let h = Int(parts[0]) { return h * h * 2 }
+        return 0
     }
 
     var isSelectable: Bool {
@@ -505,6 +564,7 @@ final class BrowserModel: NSObject, ObservableObject {
         }
         candidates[index].state = .checking
         candidates[index].info = nil
+        candidates[index].selectedVariantURL = nil
         DiagnosticsLog.write("[候选] 地址已修改 → 重新检测 \(newURL.absoluteString)")
 
         let sourcePage = candidates[index].sourcePageURL ?? activeTabURL()
@@ -822,9 +882,16 @@ final class BrowserModel: NSObject, ObservableObject {
     /// 标记已加入下载队列（灰显，避免重复添加）
     func markAdded(urls: [String]) {
         let set = Set(urls)
-        for index in candidates.indices where set.contains(candidates[index].id) {
-            candidates[index].addedToDownloads = true
-            candidates[index].selected = false
+        for index in candidates.indices {
+            var matched = set.contains(candidates[index].id)
+            if !matched, let info = candidates[index].info, info.isMaster,
+               info.variants.contains(where: { set.contains($0.url) }) {
+                matched = true
+            }
+            if matched {
+                candidates[index].addedToDownloads = true
+                candidates[index].selected = false
+            }
         }
     }
 
@@ -851,11 +918,10 @@ final class BrowserModel: NSObject, ObservableObject {
     private func downloadPayload(for candidate: Candidate) -> (url: URL, title: String, httpContext: BrowserHTTPContext?) {
         var target = candidate.url
         var title = candidate.title
-        if let info = candidate.info, info.isMaster,
-           let best = info.variants.max(by: { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }),
-           let variantURL = URL(string: best.url) {
+        if let variant = candidate.resolvedMasterVariant,
+           let variantURL = URL(string: variant.url) {
             target = variantURL
-            if let resolution = best.resolution { title += " \(resolution)" }
+            if let resolution = variant.resolution, !resolution.isEmpty { title += " \(resolution)" }
         }
         return (url: target, title: title, httpContext: candidate.httpContext)
     }
@@ -1071,6 +1137,7 @@ final class BrowserModel: NSObject, ObservableObject {
         guard let index = candidates.firstIndex(where: { $0.id == id }) else { return }
         candidates[index].state = .checking
         candidates[index].info = nil
+        candidates[index].selectedVariantURL = nil
         DiagnosticsLog.write("[候选] 手动重试检测 \(candidates[index].url.absoluteString)")
         startInspect(id)
     }
@@ -2672,6 +2739,25 @@ struct CandidateRow: View {
                     .font(.caption)
                     .foregroundStyle(candidate.isSelectable ? Color.secondary : Color.red)
 
+                if let info = candidate.info, info.isMaster, info.variants.count > 1 {
+                    HStack(spacing: 4) {
+                        Text("码率")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Picker("码率", selection: variantBinding) {
+                            Text(defaultVariantLabel).tag("")
+                            ForEach(candidate.sortedMasterVariants, id: \.url) { variant in
+                                Text(Candidate.variantLabel(variant)).tag(variant.url)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .font(.caption2)
+                        .tint(.accentColor)
+                        .disabled(candidate.addedToDownloads)
+                    }
+                }
+
                 HStack(spacing: 6) {
                     Text(candidate.seenTimeText)
                         .font(.caption2.monospacedDigit())
@@ -2736,6 +2822,29 @@ struct CandidateRow: View {
         guard candidate.draftError == nil, candidate.hasDraftChange else { return }
         urlFocused = false
         onCommitURL()
+    }
+
+    private var defaultVariantLabel: String {
+        guard let info = candidate.info, info.isMaster, !info.variants.isEmpty,
+              let best = info.variants.max(by: { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }) else {
+            return "自动最高（默认）"
+        }
+        let res = (best.resolution ?? "").isEmpty ? "未知分辨率" : (best.resolution ?? "")
+        return "自动最高（\(res)）"
+    }
+
+    private var variantBinding: Binding<String> {
+        Binding(get: {
+            guard let selected = candidate.selectedVariantURL,
+                  let info = candidate.info,
+                  info.isMaster,
+                  info.variants.contains(where: { $0.url == selected }) else {
+                return ""
+            }
+            return selected
+        }, set: { value in
+            candidate.selectedVariantURL = value.isEmpty ? nil : value
+        })
     }
 }
 

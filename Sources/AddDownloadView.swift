@@ -204,6 +204,7 @@ struct AddDownloadView: View {
         }
         rows[index].state = .checking
         rows[index].info = nil
+        rows[index].selectedVariantURL = nil
         DiagnosticsLog.write("[候选] 地址已修改 → 重新检测 \(newURL.absoluteString)")
 
         Task {
@@ -282,12 +283,11 @@ struct AddDownloadView: View {
             var target = row.url
             var title = row.title
             var codecs: String?
-            if let info = row.info, info.isMaster,
-               let best = info.variants.max(by: { ($0.bandwidth ?? 0) < ($1.bandwidth ?? 0) }),
-               let variantURL = URL(string: best.url) {
+            if let variant = row.resolvedMasterVariant,
+               let variantURL = URL(string: variant.url) {
                 target = variantURL
-                codecs = best.codecs
-                if let resolution = best.resolution { title += " \(resolution)" }
+                codecs = variant.codecs
+                if let resolution = variant.resolution, !resolution.isEmpty { title += " \(resolution)" }
             } else if let info = row.info {
                 codecs = info.variants.first?.codecs
             }
