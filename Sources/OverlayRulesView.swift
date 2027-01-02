@@ -111,7 +111,7 @@ struct OverlayRulesView: View {
 /// 层叠元素列表：用于"点不到"的浮窗（pointer-events:none / 被遮挡等）
 struct OverlayFixedListSheet: View {
     let items: [WebSnifferBrowser.OverlayChainLevel]
-    let onPick: (String) -> Void
+    let onPick: (String, String?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -124,14 +124,14 @@ struct OverlayFixedListSheet: View {
                 }
                 ForEach(items) { item in
                     Button {
-                        onPick(item.signature)
+                        onPick(item.signature, item.host)
                         dismiss()
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.label)
                                     .lineLimit(1)
-                                Text("\(item.width)×\(item.height)")
+                                Text((item.host?.isEmpty == false ? item.host! + " · " : "") + "\(item.width)×\(item.height)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }

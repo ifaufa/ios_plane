@@ -207,46 +207,35 @@ enum BrowserOverlayBlocker {
             }catch(e){}
           }
 
-          // 对外接口
-          window.__hgOverlayApply = function(extra){
+          function postToChildren(msg){
             try{
-              if (extra && RULES.indexOf(extra) < 0) RULES.push(extra);
-              PARSED = parseRules(RULES);
-              apply();
-            }catch(e){}
-            return 'ok';
-          };
-          window.__hgOverlaySetRules = function(list){
-            setCurrentRules(list || []);
-            return 'ok';
-          };
-          window.__hgOverlaySetRulesForHost = function(host, list){
-            try{
-              var h = String(host || '').toLowerCase();
-              if (h) RULES_BY_HOST[h] = list || [];
-              if (normHost(h) === normHost(location.hostname || '')){
-                setCurrentRules(rulesForHost(location.hostname || ''));
+              var frames = window.frames;
+              for (var i = 0; i < frames.length; i++){
+                try{ frames[i].postMessage(msg, '*'); }catch(e){}
               }
             }catch(e){}
-            return 'ok';
-          };
-          window.__hgOverlayRestore = function(){
+          }
+          function restoreLocal(){
             try{
               var nodes = document.querySelectorAll('[data-hg-hidden]');
               for (var i = 0; i < nodes.length; i++){ restoreEl(nodes[i]); }
               if (observer){ observer.disconnect(); observer = null; }
             }catch(e){}
-            return 'restored';
-          };
-          window.__hgSetPick = function(on){
-            window.__hgOverlayPickOn = !!on;
-            return window.__hgOverlayPickOn ? 'on' : 'off';
-          };
-          window.__hgOverlayListFixed = function(){
+          }
+          function setRulesForHostLocal(host, list){
+            try{
+              var h = String(host || '').toLowerCase();
+              if (h) RULES_BY_HOST[h] = (list || []).slice();
+              if (normHost(h) === normHost(location.hostname || '')){
+                setCurrentRules(rulesForHost(location.hostname || ''));
+              }
+            }catch(e){}
+          }
+          function collectFixedList(){
             try{
               var out = [];
               var root = document.body || document.documentElement;
-              if (!root) return '[]';
+              if (!root) return out;
               var nodes = root.getElementsByTagName('*');
               for (var i = 0; i < nodes.length && out.length < 40; i++){
                 var el = nodes[i];
@@ -263,36 +252,172 @@ enum BrowserOverlayBlocker {
                   w: Math.round(r.width),
                   h: Math.round(r.height),
                   top: Math.round(r.top),
-                  left: Math.round(r.left)
+                  left: Math.round(r.left),
+                  host: String(location.hostname || '').toLowerCase(),
+                  frame: String(location.href || '')
                 });
               }
-              return JSON.stringify(out);
-            }catch(e){ return '[]'; }
-          };
-          document.addEventListener('click', function(e){
-            if (!window.__hgOverlayPickOn) return;
-            var el = e.target;
-            if (!el) return;
-            e.preventDefault();
-            e.stopPropagation();
+              return out;
+            }catch(e){ return []; }
+          }
+          function sendFixedList(id){
+            try{
+              if (!id) return;
+              var payload = JSON.stringify({ id: String(id), items: collectFixedList() });
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.overlayFixedList){
+                window.webkit.messageHandlers.overlayFixedList.postMessage(payload);
+              }
+            }catch(e){}
+          }
+          function elementNodesFromEvent(e){
+            var nodes = [];
+            try{
+              if (e && typeof e.composedPath === 'function'){
+                var path = e.composedPath();
+                for (var i = 0; i < path.length && nodes.length < 8; i++){
+                  var n = path[i];
+                  if (n && n.nodeType === 1 && n.tagName) nodes.push(n);
+                }
+              }
+            }catch(err){}
+            if (!nodes.length){
+              try{
+                var el = e && e.target;
+                if (el && el.nodeType === 3) el = el.parentElement;
+                while (el && nodes.length < 8){
+                  if (el.nodeType === 1 && el.tagName) nodes.push(el);
+                  el = el.parentElement;
+                }
+              }catch(err){}
+            }
+            return nodes;
+          }
+          function buildPickChain(e){
+            var nodes = elementNodesFromEvent(e);
             var chain = [];
-            var node = el;
-            for (var i = 0; i < 4 && node; i++){
-              var cls = (node.className && typeof node.className === 'string')
-                        ? node.className.trim().split(/\\s+/)[0] : '';
-              var r = node.getBoundingClientRect();
-              chain.push({
-                sig: sig(node),
-                label: node.tagName.toLowerCase() + (cls ? ('.' + cls) : ''),
-                w: Math.round(r.width),
-                h: Math.round(r.height)
-              });
-              node = node.parentElement;
+            for (var i = 0; i < nodes.length && chain.length < 4; i++){
+              var node = nodes[i];
+              try{
+                var cls = (node.className && typeof node.className === 'string')
+                          ? node.className.trim().split(/\\s+/)[0] : '';
+                var r = node.getBoundingClientRect();
+                var shadow = false;
+                try{
+                  var root = node.getRootNode ? node.getRootNode() : null;
+                  shadow = !!(root && root !== document && root.nodeType === 11);
+                }catch(err){}
+                chain.push({
+                  sig: sig(node),
+                  label: node.tagName.toLowerCase() + (cls ? ('.' + cls) : '') + (shadow ? '(Shadow)' : ''),
+                  w: Math.round(r.width),
+                  h: Math.round(r.height)
+                });
+              }catch(err){}
             }
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.overlayPick){
-              window.webkit.messageHandlers.overlayPick.postMessage(JSON.stringify({ chain: chain }));
-            }
-          }, true);
+            return chain;
+          }
+          var pickGateUntil = 0;
+          function reportPick(e){
+            if (!window.__hgOverlayPickOn) return;
+            var now = Date.now();
+            var duplicate = now < pickGateUntil;
+            try{
+              if (e && e.preventDefault) e.preventDefault();
+              if (e && e.stopPropagation) e.stopPropagation();
+              if (e && e.stopImmediatePropagation) e.stopImmediatePropagation();
+            }catch(err){}
+            if (duplicate) return;
+            pickGateUntil = now + 450;
+            var chain = buildPickChain(e);
+            if (!chain.length) return;
+            try{
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.overlayPick){
+                window.webkit.messageHandlers.overlayPick.postMessage(JSON.stringify({
+                  chain: chain,
+                  frame: String(location.href || ''),
+                  host: String(location.hostname || '').toLowerCase()
+                }));
+              }
+            }catch(err){}
+          }
+          try{
+            var pickOpts = { capture: true, passive: false };
+            window.addEventListener('pointerdown', reportPick, pickOpts);
+            window.addEventListener('touchstart', reportPick, pickOpts);
+            window.addEventListener('mousedown', reportPick, pickOpts);
+            window.addEventListener('click', reportPick, pickOpts);
+          }catch(e){}
+
+          // 对外接口
+          window.__hgOverlayApply = function(extra){
+            try{
+              if (extra && RULES.indexOf(extra) < 0) RULES.push(extra);
+              PARSED = parseRules(RULES);
+              apply();
+            }catch(e){}
+            return 'ok';
+          };
+          window.__hgOverlaySetRules = function(list){
+            try{
+              var host = String(location.hostname || '').toLowerCase();
+              var rules = list || [];
+              setRulesForHostLocal(host, rules);
+              postToChildren({ __hgOverlay: 'rulesForHost', host: host, rules: rules });
+            }catch(e){}
+            return 'ok';
+          };
+          window.__hgOverlaySetRulesForHost = function(host, list){
+            try{
+              var h = String(host || '').toLowerCase();
+              var rules = list || [];
+              setRulesForHostLocal(h, rules);
+              postToChildren({ __hgOverlay: 'rulesForHost', host: h, rules: rules });
+            }catch(e){}
+            return 'ok';
+          };
+          window.__hgOverlayRestore = function(){
+            restoreLocal();
+            postToChildren({ __hgOverlay: 'restore' });
+            return 'restored';
+          };
+          window.__hgSetPick = function(on){
+            window.__hgOverlayPickOn = !!on;
+            postToChildren({ __hgOverlay: 'pick', on: window.__hgOverlayPickOn });
+            return window.__hgOverlayPickOn ? 'on' : 'off';
+          };
+          window.__hgOverlayListFixed = function(){
+            return JSON.stringify(collectFixedList());
+          };
+          window.__hgOverlayRequestFixedList = function(id){
+            try{
+              sendFixedList(id);
+              postToChildren({ __hgOverlay: 'listRequest', id: String(id || '') });
+            }catch(e){}
+            return 'ok';
+          };
+          try{
+            window.addEventListener('message', function(ev){
+              try{
+                if (ev.source !== window.parent && ev.source !== window) return;
+                var d = ev.data;
+                if (!d || typeof d !== 'object' || !d.__hgOverlay) return;
+                var kind = d.__hgOverlay;
+                if (kind === 'pick'){
+                  window.__hgOverlayPickOn = !!d.on;
+                  postToChildren({ __hgOverlay: 'pick', on: window.__hgOverlayPickOn });
+                } else if (kind === 'rulesForHost'){
+                  setRulesForHostLocal(d.host, d.rules || []);
+                  postToChildren({ __hgOverlay: 'rulesForHost', host: d.host, rules: d.rules || [] });
+                } else if (kind === 'restore'){
+                  restoreLocal();
+                  postToChildren({ __hgOverlay: 'restore' });
+                } else if (kind === 'listRequest'){
+                  sendFixedList(d.id);
+                  postToChildren({ __hgOverlay: 'listRequest', id: d.id });
+                }
+              }catch(e){}
+            }, false);
+          }catch(e){}
 
           // 初始化：立刻套用内嵌规则 + 向原生要最新规则 + 观察 DOM
           try{ refreshFromMap(); }catch(e){}
